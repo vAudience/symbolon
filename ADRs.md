@@ -5,3 +5,101 @@
 **Context.** JWTs avoid a storage lookup but make revocation slow and need key rotation.
 **Decision.** Opaque, hashed tokens; every check hits storage (callers may add a short cache).
 **Consequence.** Revocation takes effect immediately; one indexed lookup per request.
+
+## ADR-002 — Token format, hashing and kinds (2026-12-06)
+
+**Context.** Tokens must be found by secret scanners, reject typos without a lookup, and be safe to
+store. One service needs several kinds: personal tokens now, agent, access, refresh and device
+tokens later.
+
+**Decision.**
+- **Format.** `<prefix>_<id 12><secret 32><checksum 6>`, base62, with a fixed-width body
+  ([docs/tokens.md](docs/tokens.md)).
+- **Checksum.** CRC32, encoded as fixed-width base62 and compared as a string, so it has one valid
+  spelling. It covers the prefix, so a token cannot be moved to another kind or service.
+- **Randomness.** Rejection sampling, so there is no modulo bias.
+- **Kinds.** One prefix per kind (`Config.Kinds`). No prefix may extend another.
+- **Hashing.** SHA-256 of the full token, stored as hex with a `hash_alg` column.
+  - **No pepper and no slow KDF.** The secret carries about 190 bits of entropy, so a stolen hash
+    can't be brute-forced, and a slow KDF would only cost CPU on every request. A pepper would
+    defend only against a reader of the database who is not also a writer, and a writer can mint
+    tokens anyway.
+  - **Algorithm changes.** `hash_alg` lets a later release change the algorithm row by row.
+- **Comparison.** Constant time, with no dummy-hash timing equalisation. Database jitter dwarfs the
+  difference, and token ids are documented as not secret.
+- **Ids.** The public id is `tok_<id>`, matching the house prefixed-id style; storage keeps the bare
+  id.
+
+**Consequence.**
+- The documented regex finds tokens offline.
+- Malformed input never reaches the database.
+- Several kinds can share one table without ambiguity.
+- Changing the format or algorithm is a versioned migration, not a rewrite.
+
+## ADR-003 — Closed scope set, no wildcards or constraints in v0.1 (2026-12-06)
+
+**Context.** Wildcards (`items:*`) and per-object constraints (`items:read:123`) are the usual route
+to privilege escalation: a scope ends up matching more than it says.
+
+**Decision.**
+- Scopes are `resource:action`, matched exactly and case-sensitively.
+- The host registers the closed set; Issue refuses anything else.
+- Verify intersects the stored scopes with the current set, so removing a scope takes effect at
+  once.
+- Rotate narrows to the scopes still granted.
+- At most 32 scopes per token.
+
+**Consequence.** Matching is trivially auditable. Hosts that need object-level rules apply them in
+their own authorization layer. Wildcards or constraints may come later as an explicit, separately
+reviewed feature.
+
+## ADR-004 — Self-migrating, expand-only storage with split handles (2026-12-06)
+
+**Context.** symbolon lives inside host databases that have their own migration tools (askur uses
+golang-migrate), and hosts run SQLite with split handles: a single-connection writer and a
+`query_only` reader pool.
+
+**Decision.**
+- **Migrations.** `sqlstore.Migrate` owns symbolon's tables and its own version table. It runs one
+  transaction under a symbolon-specific PostgreSQL advisory lock, or under SQLite `BEGIN IMMEDIATE`.
+- **Expand-only.** Migrations only add; a guard test enforces it.
+  - An older release keeps running on a newer schema.
+  - `Migrate` refuses to touch a newer one.
+  - `Check` reports an older one.
+- **Columns for later kinds.** Migration 1 already holds the columns the device flow and the
+  authorization server need.
+- **Handles.** The store takes a writer and an optional reader handle.
+- **SQLite write transactions.** These use a dedicated connection with `BEGIN IMMEDIATE`, and roll
+  back under a context that cannot be canceled.
+- **One SQL text.** A single text with `$n` placeholders serves both dialects; times are fixed-width
+  UTC text.
+- **No driver import.**
+
+**Consequence.**
+- Hosts call one function at start-up and need no coordination across instances.
+- No later DC needs a table rebuild.
+- The library stays free of driver dependencies.
+- Every query is tested on both dialects through one conformance suite.
+
+## ADR-005 — Sentinel errors, no logging, Observer and OnEvent (2026-12-06)
+
+**Context.**
+- The library must not decide how a host logs, alerts or audits.
+- The library must not leak to clients which part of a token was wrong.
+- The library must not depend on a private error framework.
+
+**Decision.**
+- **Errors.** Standard Go sentinel errors, with `RequestError`/`ConfigError` naming the field and
+  never the value.
+- **Verify.** Verify returns only `ErrInvalid`, `ErrUnavailable` or the context's error. The precise
+  outcome goes to an `Observer`, from a closed set that is safe as a metric label.
+- **Deadlines.** A deadline that passes while waiting for the store is an outage (`ErrUnavailable`,
+  wrapping `context.DeadlineExceeded`). A cancellation by the client is not.
+- **Changes.** Changes are reported to `OnEvent` inside the write transaction, with its executor, so
+  a host's audit row commits or rolls back with the token change.
+- **Logging.** The library never logs.
+
+**Consequence.**
+- Hosts (askur first) map the sentinels to their own error codes.
+- Metrics and audit stay the host's.
+- A careless host that echoes errors still leaks nothing useful.

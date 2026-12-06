@@ -1,0 +1,750 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package symbolon
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"time"
+)
+
+// Service defaults and limits.
+const (
+	DefaultLastUsedInterval = time.Minute
+	DefaultListLimit        = 50
+	MaxListLimit            = 200
+	// TokenIDPrefix is how a token id is shown to hosts and users (tok_…).
+	// The token string and the store hold the bare id.
+	TokenIDPrefix = "tok_"
+	// issueAttempts bounds retries on an id collision (71 bits: never in
+	// practice, but an insert is never an overwrite).
+	issueAttempts  = 3
+	cursorSep      = "|"
+	timePrecision  = time.Microsecond
+	cursorTimeForm = "2006-01-02T15:04:05.000000Z"
+)
+
+// Config configures a Service.
+type Config struct {
+	// Store holds the tokens (sqlstore.New). Required.
+	Store Store
+	// Kinds maps each kind the service issues to its visible prefix.
+	// Required. No prefix may extend another (askur vs askur_pat).
+	Kinds map[Kind]Format
+	// Scopes is the closed set of scopes the service grants. Issue refuses
+	// any other; Verify ignores stored scopes that are no longer listed.
+	Scopes []Scope
+	// MaxLifetime bounds ExpiresAt - now at Issue and Rotate. Required.
+	MaxLifetime time.Duration
+	// LastUsedInterval is the minimum time between last-used writes for one
+	// token. Zero means DefaultLastUsedInterval.
+	LastUsedInterval time.Duration
+	// RecordIP stores the client address with last-used. Off by default:
+	// an IP address is personal data.
+	RecordIP bool
+	// ValidateOwner checks OrgID, SubjectID, CreatedBy and Actor. Nil means
+	// DefaultValidateOwner.
+	ValidateOwner func(id string) bool
+	// CheckSubject, when set, runs on every Verify after the token itself
+	// checked out, so a host can refuse tokens of a user who left the org
+	// or a deleted org. Return an error wrapping ErrUnavailable for an
+	// outage; any other error refuses the token.
+	CheckSubject func(ctx context.Context, p Principal) error
+	// OnEvent, when set, runs inside the write transaction of every token
+	// change. An error rolls the change back.
+	OnEvent func(ctx context.Context, ex Executor, e Event) error
+	// Observer, when set, receives every verification outcome.
+	Observer Observer
+	// Clock returns the current time. Nil means time.Now.
+	Clock func() time.Time
+	// Rand is the randomness source for ids and secrets. Nil means
+	// crypto/rand.Reader. Only tests replace it.
+	Rand io.Reader
+}
+
+// Service issues, verifies, rotates and revokes tokens. It is safe for
+// concurrent use.
+type Service struct {
+	cfg     Config
+	formats formatSet
+	allowed map[Scope]bool
+}
+
+// New validates cfg and returns a Service.
+func New(cfg Config) (*Service, error) {
+	if cfg.Store == nil {
+		return nil, invalidConfig("Store")
+	}
+	fs, err := newFormatSet(cfg.Kinds)
+	if err != nil {
+		return nil, err
+	}
+	if len(cfg.Scopes) == 0 {
+		return nil, invalidConfig("Scopes")
+	}
+	allowed := make(map[Scope]bool, len(cfg.Scopes))
+	for _, s := range cfg.Scopes {
+		if _, ok := ParseScope(string(s)); !ok {
+			return nil, invalidConfig("Scopes")
+		}
+		allowed[s] = true
+	}
+	if cfg.MaxLifetime <= 0 {
+		return nil, invalidConfig("MaxLifetime")
+	}
+	if cfg.LastUsedInterval < 0 {
+		return nil, invalidConfig("LastUsedInterval")
+	}
+	if cfg.LastUsedInterval == 0 {
+		cfg.LastUsedInterval = DefaultLastUsedInterval
+	}
+	if cfg.ValidateOwner == nil {
+		cfg.ValidateOwner = DefaultValidateOwner
+	}
+	if cfg.Clock == nil {
+		cfg.Clock = time.Now
+	}
+	if cfg.Rand == nil {
+		cfg.Rand = rand.Reader
+	}
+	return &Service{cfg: cfg, formats: fs, allowed: allowed}, nil
+}
+
+func (s *Service) now() time.Time { return s.cfg.Clock().UTC().Truncate(timePrecision) }
+
+func (s *Service) observe(ctx context.Context, o Outcome, k Kind, id string) {
+	if s.cfg.Observer != nil {
+		s.cfg.Observer.ObserveVerify(ctx, VerifyEvent{Outcome: o, Kind: k, TokenID: id})
+	}
+}
+
+// VerifyRequest narrows what Verify accepts.
+type VerifyRequest struct {
+	// AcceptKinds lists the kinds this caller takes. Empty means KindPAT
+	// only, so a refresh or device token is never accepted by accident.
+	AcceptKinds []Kind
+	// ClientIP is recorded with last-used when Config.RecordIP is set.
+	ClientIP string
+}
+
+// Verify checks a presented token and returns its principal. Every refusal
+// is ErrInvalid; an unreadable store is ErrUnavailable (never success); a
+// canceled context returns the context's error. The precise outcome goes to
+// the Observer. Verify does not check scopes: use Principal.Satisfies or
+// the middleware.
+func (s *Service) Verify(ctx context.Context, raw string, req VerifyRequest) (Principal, error) {
+	pt, ok := s.formats.parse(raw)
+	if !ok {
+		s.observe(ctx, OutcomeMalformed, "", "")
+		return Principal{}, ErrInvalid
+	}
+	tokenID := TokenIDPrefix + pt.id
+	if !acceptsKind(req.AcceptKinds, pt.kind) {
+		s.observe(ctx, OutcomeKindRefused, pt.kind, tokenID)
+		return Principal{}, ErrInvalid
+	}
+	rec, err := s.cfg.Store.Get(ctx, pt.id)
+	switch {
+	case errors.Is(err, ErrNotFound):
+		s.observe(ctx, OutcomeUnknown, pt.kind, tokenID)
+		return Principal{}, ErrInvalid
+	case err != nil:
+		return Principal{}, s.storeFailure(ctx, pt.kind, tokenID)
+	}
+	// Nothing about the row's state is revealed until the secret matched:
+	// a wrong secret on a revoked or expired token is a mismatch.
+	stored, err := hex.DecodeString(rec.Hash)
+	if err != nil || rec.HashAlg != HashAlgSHA256 || len(stored) != sha256Size {
+		s.observe(ctx, OutcomeCorrupt, pt.kind, tokenID)
+		return Principal{}, ErrInvalid
+	}
+	presented, _ := hex.DecodeString(hashToken(pt.raw))
+	if subtle.ConstantTimeCompare(stored, presented) != 1 {
+		s.observe(ctx, OutcomeMismatch, pt.kind, tokenID)
+		return Principal{}, ErrInvalid
+	}
+	scopes, scopesOK := parseStoredScopes(rec.Scopes)
+	if rec.Kind != pt.kind || rec.Prefix != pt.prefix || !scopesOK {
+		s.observe(ctx, OutcomeCorrupt, pt.kind, tokenID)
+		return Principal{}, ErrInvalid
+	}
+	now := s.now()
+	if rec.RevokedAt != nil {
+		s.observe(ctx, OutcomeRevoked, pt.kind, tokenID)
+		return Principal{}, ErrInvalid
+	}
+	if !now.Before(rec.ExpiresAt) {
+		s.observe(ctx, OutcomeExpired, pt.kind, tokenID)
+		return Principal{}, ErrInvalid
+	}
+	p := Principal{
+		TokenID: tokenID, Kind: rec.Kind, SubjectType: rec.SubjectType, SubjectID: rec.SubjectID,
+		OrgID: rec.OrgID, CreatedBy: rec.CreatedBy, ClientID: rec.ClientID, Resource: rec.Resource,
+		Scopes: scopes.intersect(s.allowed), ExpiresAt: rec.ExpiresAt,
+	}
+	if s.cfg.CheckSubject != nil {
+		if err := s.cfg.CheckSubject(ctx, p); err != nil {
+			if errors.Is(err, ErrUnavailable) {
+				return Principal{}, s.storeFailure(ctx, pt.kind, tokenID)
+			}
+			s.observe(ctx, OutcomeSubjectRefused, pt.kind, tokenID)
+			return Principal{}, ErrInvalid
+		}
+	}
+	s.observe(ctx, OutcomeOK, pt.kind, tokenID)
+	s.touch(ctx, rec, now, req.ClientIP, tokenID)
+	return p, nil
+}
+
+const sha256Size = 32
+
+// storeFailure separates a caller that went away from a store outage: only
+// the latter should page anyone. A deadline is an outage: the caller is
+// still waiting for an answer, and a store too slow for the deadline is
+// exactly what an alert on OutcomeUnavailable should see. The error then
+// wraps both ErrUnavailable and context.DeadlineExceeded.
+func (s *Service) storeFailure(ctx context.Context, k Kind, tokenID string) error {
+	switch ctxErr := ctx.Err(); {
+	case errors.Is(ctxErr, context.Canceled):
+		s.observe(ctx, OutcomeCanceled, k, tokenID)
+		return ctxErr
+	case ctxErr != nil:
+		s.observe(ctx, OutcomeUnavailable, k, tokenID)
+		return fmt.Errorf("%w: %w", ErrUnavailable, ctxErr)
+	}
+	s.observe(ctx, OutcomeUnavailable, k, tokenID)
+	return ErrUnavailable
+}
+
+// touch writes last-used when the stored value is stale. It never decides
+// the request: a busy writer must not turn into refused tokens.
+func (s *Service) touch(ctx context.Context, rec Record, now time.Time, clientIP, tokenID string) {
+	staleBefore := now.Add(-s.cfg.LastUsedInterval)
+	if rec.LastUsedAt != nil && rec.LastUsedAt.After(staleBefore) {
+		return
+	}
+	ip := ""
+	if s.cfg.RecordIP {
+		ip = normaliseIP(clientIP)
+	}
+	if err := s.cfg.Store.Touch(ctx, rec.ID, now, ip, staleBefore); err != nil {
+		s.observe(ctx, OutcomeTouchFailed, rec.Kind, tokenID)
+	}
+}
+
+func acceptsKind(accept []Kind, k Kind) bool {
+	if len(accept) == 0 {
+		return k == KindPAT
+	}
+	for _, a := range accept {
+		if a == k {
+			return true
+		}
+	}
+	return false
+}
+
+// IssueRequest describes a new token.
+type IssueRequest struct {
+	Kind        Kind
+	OrgID       string
+	SubjectType string
+	SubjectID   string
+	// CreatedBy is who minted the token when that is not the subject (a
+	// user creating an agent token). Optional.
+	CreatedBy string
+	Name      string
+	Scopes    []Scope
+	ExpiresAt time.Time
+	// ClientID and Resource bind OAuth tokens to a client and an audience
+	// (RFC 8707). Optional.
+	ClientID string
+	Resource string
+	// Metadata is a JSON object of at most MaxMetadataBytes. Optional.
+	Metadata json.RawMessage
+}
+
+// Token is a stored token as a host sees it. It never holds the secret or
+// its hash.
+type Token struct {
+	ID            string
+	Kind          Kind
+	Name          string
+	SubjectType   string
+	SubjectID     string
+	OrgID         string
+	CreatedBy     string
+	ClientID      string
+	Resource      string
+	Metadata      json.RawMessage
+	Scopes        Scopes
+	CreatedAt     time.Time
+	ExpiresAt     time.Time
+	LastUsedAt    *time.Time
+	LastUsedIP    string
+	RevokedAt     *time.Time
+	RevokedReason RevokeReason
+	ReplacedBy    string
+}
+
+// Issued is a new token: its metadata and the plaintext, shown once.
+type Issued struct {
+	Token  Token
+	Secret Secret
+}
+
+// Issue creates a token.
+func (s *Service) Issue(ctx context.Context, req IssueRequest) (Issued, error) {
+	prefix, ok := s.formats.prefixOf(req.Kind)
+	if !ok {
+		return Issued{}, invalidField(fieldKind)
+	}
+	now := s.now()
+	scopes, err := s.checkIssue(req, now)
+	if err != nil {
+		return Issued{}, err
+	}
+	rec := Record{
+		Kind: req.Kind, Prefix: prefix, HashAlg: HashAlgSHA256, Name: req.Name,
+		SubjectType: req.SubjectType, SubjectID: req.SubjectID, OrgID: req.OrgID, CreatedBy: req.CreatedBy,
+		ClientID: req.ClientID, Resource: req.Resource, Metadata: string(req.Metadata),
+		Scopes: scopes.String(), CreatedAt: now, ExpiresAt: req.ExpiresAt.UTC().Truncate(timePrecision),
+	}
+	var secret string
+	err = s.withFreshID(ctx, prefix, &rec, &secret, func(ctx context.Context, tx StoreTx) error {
+		if err := tx.Insert(ctx, rec); err != nil {
+			return err
+		}
+		return s.emit(ctx, tx, Event{
+			Type: EventIssued, TokenID: TokenIDPrefix + rec.ID, Kind: rec.Kind, OrgID: rec.OrgID,
+			SubjectType: rec.SubjectType, SubjectID: rec.SubjectID, Actor: actorOr(req.CreatedBy, req.SubjectID),
+		})
+	})
+	if err != nil {
+		return Issued{}, err
+	}
+	return Issued{Token: tokenOf(rec), Secret: Secret{value: secret}}, nil
+}
+
+// withFreshID mints a token into rec/secret and runs fn in a write
+// transaction, retrying with a new id when the id already exists.
+func (s *Service) withFreshID(ctx context.Context, prefix string, rec *Record, secret *string,
+	fn func(ctx context.Context, tx StoreTx) error) error {
+	for attempt := 0; ; attempt++ {
+		id, raw, err := newToken(s.cfg.Rand, prefix)
+		if err != nil {
+			return err
+		}
+		rec.ID, rec.Hash, *secret = id, hashToken(raw), raw
+		err = s.cfg.Store.Write(ctx, fn)
+		if !errors.Is(err, ErrDuplicateID) || attempt+1 >= issueAttempts {
+			return s.writeErr(ctx, err)
+		}
+	}
+}
+
+// writeErr keeps request errors and the caller's own sentinels, and turns
+// everything else from the store into ErrUnavailable (or the context's
+// error).
+func (s *Service) writeErr(ctx context.Context, err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, ErrInvalidRequest), errors.Is(err, ErrNotFound), errors.Is(err, ErrRevoked):
+		return err
+	case ctx.Err() != nil:
+		return ctx.Err()
+	case errors.Is(err, errEventRejected):
+		return err
+	default:
+		return ErrUnavailable
+	}
+}
+
+// errEventRejected wraps an OnEvent error so it is returned as the host's
+// own error, not as a store outage.
+var errEventRejected = errors.New("symbolon: OnEvent rejected the change")
+
+type eventError struct{ err error }
+
+func (e *eventError) Error() string   { return errEventRejected.Error() + ": " + e.err.Error() }
+func (e *eventError) Unwrap() []error { return []error{errEventRejected, e.err} }
+
+func (s *Service) emit(ctx context.Context, tx StoreTx, e Event) error {
+	if s.cfg.OnEvent == nil {
+		return nil
+	}
+	if err := s.cfg.OnEvent(ctx, tx.Executor(), e); err != nil {
+		return &eventError{err: err}
+	}
+	return nil
+}
+
+func actorOr(actor, fallback string) string {
+	if actor != "" {
+		return actor
+	}
+	return fallback
+}
+
+func (s *Service) checkIssue(req IssueRequest, now time.Time) (Scopes, error) {
+	if !s.cfg.ValidateOwner(req.OrgID) {
+		return nil, invalidField(fieldOrgID)
+	}
+	if !subjectTypePattern.MatchString(req.SubjectType) {
+		return nil, invalidField(fieldSubjectType)
+	}
+	if !s.cfg.ValidateOwner(req.SubjectID) {
+		return nil, invalidField(fieldSubjectID)
+	}
+	if req.CreatedBy != "" && !s.cfg.ValidateOwner(req.CreatedBy) {
+		return nil, invalidField(fieldCreatedBy)
+	}
+	if !validText(req.Name, 1, MaxNameRunes) {
+		return nil, invalidField(fieldName)
+	}
+	scopes, err := s.checkScopes(req.Scopes)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.checkExpiry(req.ExpiresAt, now); err != nil {
+		return nil, err
+	}
+	if req.ClientID != "" && !validText(req.ClientID, 1, MaxClientIDLen) {
+		return nil, invalidField(fieldClientID)
+	}
+	if !validResource(req.Resource) {
+		return nil, invalidField(fieldResource)
+	}
+	if !validMetadata(req.Metadata) {
+		return nil, invalidField(fieldMetadata)
+	}
+	return scopes, nil
+}
+
+func (s *Service) checkScopes(in []Scope) (Scopes, error) {
+	scopes, ok := canonicalScopes(in)
+	if !ok || len(scopes) == 0 || len(scopes) > MaxScopesPerToken {
+		return nil, invalidField(fieldScopes)
+	}
+	for _, sc := range scopes {
+		if !s.allowed[sc] {
+			return nil, invalidField(fieldScopes)
+		}
+	}
+	return scopes, nil
+}
+
+func (s *Service) checkExpiry(exp, now time.Time) error {
+	exp = exp.UTC().Truncate(timePrecision)
+	if !exp.After(now) || exp.Sub(now) > s.cfg.MaxLifetime {
+		return invalidField(fieldExpiresAt)
+	}
+	return nil
+}
+
+func tokenOf(r Record) Token {
+	scopes, _ := parseStoredScopes(r.Scopes)
+	t := Token{
+		ID: TokenIDPrefix + r.ID, Kind: r.Kind, Name: r.Name, SubjectType: r.SubjectType, SubjectID: r.SubjectID,
+		OrgID: r.OrgID, CreatedBy: r.CreatedBy, ClientID: r.ClientID, Resource: r.Resource, Scopes: scopes,
+		CreatedAt: r.CreatedAt, ExpiresAt: r.ExpiresAt, LastUsedAt: r.LastUsedAt, LastUsedIP: r.LastUsedIP,
+		RevokedAt: r.RevokedAt, RevokedReason: RevokeReason(r.RevokedReason),
+	}
+	if r.Metadata != "" {
+		t.Metadata = json.RawMessage(r.Metadata)
+	}
+	if r.ReplacedBy != "" {
+		t.ReplacedBy = TokenIDPrefix + r.ReplacedBy
+	}
+	return t
+}
+
+// bareID turns a tok_… id into the stored id. A malformed id can match
+// nothing, so it is reported as not found.
+func bareID(tokenID string) (string, bool) {
+	id, ok := strings.CutPrefix(tokenID, TokenIDPrefix)
+	return id, ok && len(id) == IDLength && isBase62(id)
+}
+
+// RevokeRequest revokes one token.
+type RevokeRequest struct {
+	OrgID string
+	// SubjectID, when set, also requires the token to belong to this
+	// subject: the safe default for "a user revokes their own token".
+	SubjectID string
+	TokenID   string
+	Reason    RevokeReason
+	Actor     string
+}
+
+// Revoke revokes a token. Revoking an already revoked token succeeds and
+// keeps the first revocation. A token of another org (or subject) is
+// ErrNotFound.
+func (s *Service) Revoke(ctx context.Context, req RevokeRequest) error {
+	if err := s.checkManage(req.OrgID, req.SubjectID, req.Actor); err != nil {
+		return err
+	}
+	if !callerReasons[req.Reason] {
+		return invalidField(fieldReason)
+	}
+	id, ok := bareID(req.TokenID)
+	if !ok {
+		return ErrNotFound
+	}
+	now := s.now()
+	err := s.cfg.Store.Write(ctx, func(ctx context.Context, tx StoreTx) error {
+		n, err := tx.Revoke(ctx, RevokeQuery{OrgID: req.OrgID, SubjectID: req.SubjectID, TokenID: id, At: now, Reason: req.Reason})
+		if err != nil {
+			return err
+		}
+		rec, err := tx.Get(ctx, id)
+		if errors.Is(err, ErrNotFound) || (err == nil && !owns(rec, req.OrgID, req.SubjectID)) {
+			return ErrNotFound
+		}
+		if err != nil || n == 0 {
+			return err // already revoked: idempotent, no second event
+		}
+		return s.emit(ctx, tx, Event{
+			Type: EventRevoked, TokenID: TokenIDPrefix + id, Kind: rec.Kind, OrgID: rec.OrgID,
+			SubjectType: rec.SubjectType, SubjectID: rec.SubjectID, Actor: req.Actor, Reason: req.Reason,
+		})
+	})
+	return s.writeErr(ctx, err)
+}
+
+func owns(r Record, orgID, subjectID string) bool {
+	return r.OrgID == orgID && (subjectID == "" || r.SubjectID == subjectID)
+}
+
+func (s *Service) checkManage(orgID, subjectID, actor string) error {
+	if !s.cfg.ValidateOwner(orgID) {
+		return invalidField(fieldOrgID)
+	}
+	if subjectID != "" && !s.cfg.ValidateOwner(subjectID) {
+		return invalidField(fieldSubjectID)
+	}
+	if actor != "" && (!validText(actor, 1, MaxActorLen) || !s.cfg.ValidateOwner(actor)) {
+		return invalidField(fieldActor)
+	}
+	return nil
+}
+
+// RevokeAllRequest revokes every token of an org, or of one subject in it
+// (offboarding).
+type RevokeAllRequest struct {
+	OrgID     string
+	SubjectID string
+	Reason    RevokeReason
+	Actor     string
+}
+
+// RevokeAll revokes every unrevoked token selected by req and returns how
+// many it revoked.
+func (s *Service) RevokeAll(ctx context.Context, req RevokeAllRequest) (int64, error) {
+	if err := s.checkManage(req.OrgID, req.SubjectID, req.Actor); err != nil {
+		return 0, err
+	}
+	if !callerReasons[req.Reason] {
+		return 0, invalidField(fieldReason)
+	}
+	now := s.now()
+	var n int64
+	err := s.cfg.Store.Write(ctx, func(ctx context.Context, tx StoreTx) error {
+		var err error
+		n, err = tx.Revoke(ctx, RevokeQuery{OrgID: req.OrgID, SubjectID: req.SubjectID, At: now, Reason: req.Reason})
+		if err != nil {
+			return err
+		}
+		return s.emit(ctx, tx, Event{
+			Type: EventRevokedAll, OrgID: req.OrgID, SubjectID: req.SubjectID, Actor: req.Actor,
+			Reason: req.Reason, Count: n,
+		})
+	})
+	if err != nil {
+		return 0, s.writeErr(ctx, err)
+	}
+	return n, nil
+}
+
+// RotateRequest replaces a token with a new one.
+type RotateRequest struct {
+	OrgID     string
+	SubjectID string
+	TokenID   string
+	ExpiresAt time.Time
+	Actor     string
+}
+
+// Rotate issues a replacement for a live token (same owner, kind, name,
+// client, resource and metadata; scopes narrowed to those still granted)
+// and revokes the old one, atomically. Of concurrent rotations of one token
+// exactly one succeeds; the others get ErrRevoked. A revoked or expired
+// token is ErrRevoked; another org's token is ErrNotFound.
+func (s *Service) Rotate(ctx context.Context, req RotateRequest) (Issued, error) {
+	if err := s.checkManage(req.OrgID, req.SubjectID, req.Actor); err != nil {
+		return Issued{}, err
+	}
+	oldID, ok := bareID(req.TokenID)
+	if !ok {
+		return Issued{}, ErrNotFound
+	}
+	now := s.now()
+	if err := s.checkExpiry(req.ExpiresAt, now); err != nil {
+		return Issued{}, err
+	}
+	return s.rotate(ctx, req, oldID, now)
+}
+
+func (s *Service) rotate(ctx context.Context, req RotateRequest, oldID string, now time.Time) (Issued, error) {
+	var out Record
+	var secret string
+	for attempt := 0; ; attempt++ {
+		err := s.cfg.Store.Write(ctx, func(ctx context.Context, tx StoreTx) error {
+			old, err := tx.Get(ctx, oldID)
+			if errors.Is(err, ErrNotFound) || (err == nil && !owns(old, req.OrgID, req.SubjectID)) {
+				return ErrNotFound
+			}
+			if err != nil {
+				return err
+			}
+			if old.RevokedAt != nil || !now.Before(old.ExpiresAt) {
+				return ErrRevoked
+			}
+			stored, ok := parseStoredScopes(old.Scopes)
+			scopes := stored.intersect(s.allowed)
+			if !ok || len(scopes) == 0 {
+				return invalidField(fieldScopes)
+			}
+			id, raw, err := newToken(s.cfg.Rand, old.Prefix)
+			if err != nil {
+				return err
+			}
+			// The guarded UPDATE is the arbiter between concurrent
+			// rotations: only one sees the row unrevoked.
+			n, err := tx.Revoke(ctx, RevokeQuery{
+				OrgID: req.OrgID, SubjectID: req.SubjectID, TokenID: oldID, At: now,
+				Reason: ReasonRotated, ReplacedBy: id, NotExpiredAt: &now,
+			})
+			if err != nil {
+				return err
+			}
+			if n != 1 {
+				return ErrRevoked
+			}
+			out = old
+			out.ID, out.Hash, out.HashAlg, out.Scopes = id, hashToken(raw), HashAlgSHA256, scopes.String()
+			out.CreatedAt, out.ExpiresAt = now, req.ExpiresAt.UTC().Truncate(timePrecision)
+			out.LastUsedAt, out.LastUsedIP, out.RevokedAt, out.RevokedReason, out.ReplacedBy = nil, "", nil, "", ""
+			secret = raw
+			if err := tx.Insert(ctx, out); err != nil {
+				return err
+			}
+			return s.emit(ctx, tx, Event{
+				Type: EventRotated, TokenID: TokenIDPrefix + oldID, Kind: old.Kind, OrgID: old.OrgID,
+				SubjectType: old.SubjectType, SubjectID: old.SubjectID, Actor: req.Actor,
+				Reason: ReasonRotated, ReplacedBy: TokenIDPrefix + id,
+			})
+		})
+		if errors.Is(err, ErrDuplicateID) && attempt+1 < issueAttempts {
+			continue
+		}
+		if err != nil {
+			return Issued{}, s.writeErr(ctx, err)
+		}
+		return Issued{Token: tokenOf(out), Secret: Secret{value: secret}}, nil
+	}
+}
+
+// ListRequest selects tokens of an org (and subject). Expired tokens are
+// listed; revoked ones only with IncludeRevoked.
+type ListRequest struct {
+	OrgID          string
+	SubjectID      string
+	Kinds          []Kind
+	IncludeRevoked bool
+	// Limit is the page size, 1 to MaxListLimit. Zero means
+	// DefaultListLimit.
+	Limit int
+	// Cursor is ListPage.NextCursor of the previous page.
+	Cursor string
+}
+
+// ListPage is one page of tokens, oldest first.
+type ListPage struct {
+	Items      []Token
+	NextCursor string
+}
+
+// List returns one page of tokens.
+func (s *Service) List(ctx context.Context, req ListRequest) (ListPage, error) {
+	if err := s.checkManage(req.OrgID, req.SubjectID, ""); err != nil {
+		return ListPage{}, err
+	}
+	limit := req.Limit
+	if limit == 0 {
+		limit = DefaultListLimit
+	}
+	if limit < 1 || limit > MaxListLimit {
+		return ListPage{}, invalidField(fieldLimit)
+	}
+	for _, k := range req.Kinds {
+		if !knownKinds[k] {
+			return ListPage{}, invalidField(fieldKinds)
+		}
+	}
+	q := ListQuery{OrgID: req.OrgID, SubjectID: req.SubjectID, Kinds: req.Kinds, IncludeRevoked: req.IncludeRevoked, Limit: limit + 1}
+	if req.Cursor != "" {
+		at, id, ok := decodeCursor(req.Cursor)
+		if !ok {
+			return ListPage{}, invalidField(fieldCursor)
+		}
+		q.AfterCreatedAt, q.AfterID = at, id
+	}
+	recs, err := s.cfg.Store.List(ctx, q)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ListPage{}, ctx.Err()
+		}
+		return ListPage{}, ErrUnavailable
+	}
+	page := ListPage{Items: make([]Token, 0, min(len(recs), limit))}
+	for i, r := range recs {
+		if i == limit {
+			last := recs[limit-1]
+			page.NextCursor = encodeCursor(last.CreatedAt, last.ID)
+			break
+		}
+		page.Items = append(page.Items, tokenOf(r))
+	}
+	return page, nil
+}
+
+// The cursor is opaque to callers: base64url of "<created_at>|<id>".
+func encodeCursor(at time.Time, id string) string {
+	return base64.RawURLEncoding.EncodeToString([]byte(at.UTC().Format(cursorTimeForm) + cursorSep + id))
+}
+
+func decodeCursor(c string) (time.Time, string, bool) {
+	b, err := base64.RawURLEncoding.DecodeString(c)
+	if err != nil {
+		return time.Time{}, "", false
+	}
+	ts, id, ok := strings.Cut(string(b), cursorSep)
+	if !ok || len(id) != IDLength || !isBase62(id) {
+		return time.Time{}, "", false
+	}
+	at, err := time.Parse(cursorTimeForm, ts)
+	if err != nil {
+		return time.Time{}, "", false
+	}
+	return at, id, true
+}

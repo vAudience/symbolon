@@ -1,9 +1,11 @@
 # symbolon
 
-Scoped access tokens for Go services: personal access tokens and a built-in OAuth 2.1 authorization
-server that meets the requirements of the current MCP authorization spec, behind **any** OIDC login.
+Scoped access tokens for Go services. v0.1 provides personal access tokens that secret scanners
+recognise, `net/http` middleware, and PostgreSQL and SQLite storage. Later releases add a device
+flow and an OAuth 2.1 authorization server that meets the MCP authorization spec, behind **any**
+OIDC login.
 
-> Status: **pre-release.** No stable API yet. Scope: [`docs/SCOPE.md`](docs/SCOPE.md).
+> Status: **v0.1.0, pre-release.** The API may change before v1. Scope: [`docs/SCOPE.md`](docs/SCOPE.md).
 
 ## Why
 
@@ -13,7 +15,73 @@ all of that. symbolon lets a service act as its own authorization server for its
 while users still sign in through whatever OIDC provider they already have, and adds PATs that
 secret scanners recognise.
 
-Built for [askur](https://github.com/vaudience/askur), usable by any Go service.
+Built for [askur](https://github.com/vaudience/askur), usable by any Go service. The library imports
+nothing outside the Go standard library.
+
+## Use
+
+```go
+store, _ := sqlstore.New(sqlstore.Options{Dialect: sqlstore.DialectPostgres, Writer: db})
+if err := sqlstore.Migrate(ctx, db, sqlstore.DialectPostgres); err != nil { … }
+
+svc, err := symbolon.New(symbolon.Config{
+	Store:       store,
+	Kinds:       map[symbolon.Kind]symbolon.Format{symbolon.KindPAT: {Prefix: "myapp_pat"}},
+	Scopes:      []symbolon.Scope{"items:read", "items:write"},
+	MaxLifetime: 90 * 24 * time.Hour,
+})
+
+issued, err := svc.Issue(ctx, symbolon.IssueRequest{
+	Kind: symbolon.KindPAT, OrgID: orgID, SubjectType: "user", SubjectID: userID,
+	Name: "laptop", Scopes: []symbolon.Scope{"items:read"}, ExpiresAt: time.Now().Add(30 * 24 * time.Hour),
+})
+showOnce(issued.Secret.Reveal()) // myapp_pat_…; printing `issued` shows [REDACTED]
+
+mw, _ := middleware.New(middleware.Options{Verifier: svc, Realm: "myapp"})
+mux.Handle("GET /items", mw.Authenticate(mw.RequireScopes("items:read")(handler)))
+```
+
+The service also offers `Verify`, `Revoke`, `RevokeAll` (offboarding), `Rotate` (atomic; of several
+concurrent rotations exactly one wins) and `List` (keyset paging).
+
+**Rate-limit by client address before `Authenticate`.** Every well-formed token costs one store
+read, whether it exists or not.
+
+## Configuration
+
+| `symbolon.Config` field | Meaning                                                                                                  |
+|-------------------------|----------------------------------------------------------------------------------------------------------|
+| `Store`                 | the token store, usually a `*sqlstore.Store`. Required.                                                   |
+| `Kinds`                 | the prefix per token kind, e.g. `askur_pat`. Required; no prefix may extend another.                    |
+| `Scopes`                | the closed set of `resource:action` scopes tokens may carry. Required.                                   |
+| `MaxLifetime`           | the longest expiry Issue and Rotate accept. Required: every token expires.                               |
+| `LastUsedInterval`      | how often last-used is written for a busy token. Default 1 minute.                                       |
+| `RecordIP`              | stores the client address with last-used. Off by default, because an address is personal data.          |
+| `ValidateOwner`         | accepts org, subject and actor ids. The default accepts a lowercase UUID v4 or a prefixed NanoID.       |
+| `CheckSubject`          | called on every successful Verify; refuse principals whose user left the org.                            |
+| `OnEvent`               | called inside the write transaction of Issue, Revoke, RevokeAll and Rotate with its `Executor`. Write your audit row here; an error rolls the change back. |
+| `Observer`              | receives every Verify outcome. symbolon never logs.                                                      |
+| `Clock`                 | the time source; default `time.Now`.                                                                     |
+| `Rand`                  | the entropy source; default `crypto/rand`.                                                               |
+
+## Documentation
+
+- [Token format](docs/tokens.md): the spec, the scanner regex, the checksum, hashing and the
+  verification order.
+- [Errors and outcomes](docs/errors.md)
+- [Middleware](docs/middleware.md): the response table and header rules.
+- [Storage](docs/storage.md): the schema, `Migrate` and the SQLite handles.
+- [ADRs](ADRs.md), [Security policy](SECURITY.md), [Changelog](CHANGELOG.md)
+
+## Development
+
+`make ci-local` runs every gate:
+
+- build, vet, golangci-lint and shellcheck
+- tidy, the stdlib-only check, tests with `-race` and a coverage floor
+- fuzzing
+- PostgreSQL conformance and end-to-end tests (Docker required)
+- govulncheck, licenses, docs, public hygiene and gitleaks
 
 ## License
 

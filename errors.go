@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package symbolon
+
+import "errors"
+
+// Sentinel errors. Verify collapses every reason a token is refused into
+// ErrInvalid on purpose: the exact reason (unknown id, wrong secret,
+// revoked, expired, …) goes to the Observer only, so a host that echoes the
+// error to a client cannot tell an attacker which guess was closer. See
+// docs/errors.md for the full table.
+var (
+	// ErrInvalid: the token is not accepted (malformed, unknown, wrong
+	// secret, wrong kind, revoked, expired, subject refused).
+	ErrInvalid = errors.New("symbolon: token invalid")
+	// ErrUnavailable: the store could not answer. Verify never
+	// authenticates when it sees this (fail closed).
+	ErrUnavailable = errors.New("symbolon: token store unavailable")
+	// ErrNotFound: no such token in the caller's org (and subject, when
+	// given). Another org's token is reported the same way.
+	ErrNotFound = errors.New("symbolon: token not found")
+	// ErrRevoked: a management call (Rotate) on a token that is already
+	// revoked or expired.
+	ErrRevoked = errors.New("symbolon: token revoked or expired")
+	// ErrInvalidRequest: an Issue, Rotate, Revoke or List request breaks a
+	// rule (unknown kind or scope, bad owner, name, lifetime, metadata).
+	ErrInvalidRequest = errors.New("symbolon: invalid request")
+	// ErrInvalidConfig: New was given a configuration that cannot work.
+	ErrInvalidConfig = errors.New("symbolon: invalid configuration")
+	// ErrSchemaOutdated: the database schema is older than this library
+	// needs; run sqlstore.Migrate.
+	ErrSchemaOutdated = errors.New("symbolon: database schema outdated")
+	// ErrDuplicateID: a store refused an insert because the id exists.
+	// Issue retries with a fresh id; callers never see it.
+	ErrDuplicateID = errors.New("symbolon: duplicate token id")
+)
+
+// RequestError says which request field broke a rule. It wraps
+// ErrInvalidRequest, so errors.Is(err, ErrInvalidRequest) holds. Field is a
+// fixed field name, never input.
+type RequestError struct {
+	Field string
+}
+
+func (e *RequestError) Error() string { return ErrInvalidRequest.Error() + ": " + e.Field }
+
+// Unwrap makes errors.Is(err, ErrInvalidRequest) true.
+func (e *RequestError) Unwrap() error { return ErrInvalidRequest }
+
+func invalidField(field string) error { return &RequestError{Field: field} }
+
+// ConfigError says which Config field is unusable. It wraps
+// ErrInvalidConfig.
+type ConfigError struct {
+	Field string
+}
+
+func (e *ConfigError) Error() string { return ErrInvalidConfig.Error() + ": " + e.Field }
+
+// Unwrap makes errors.Is(err, ErrInvalidConfig) true.
+func (e *ConfigError) Unwrap() error { return ErrInvalidConfig }
+
+func invalidConfig(field string) error { return &ConfigError{Field: field} }

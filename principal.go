@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package symbolon
+
+import (
+	"context"
+	"time"
+)
+
+// Principal is who a verified token speaks for. It never holds the raw
+// token. TokenID (tok_…) is the natural key for per-token rate limits and
+// audit.
+type Principal struct {
+	TokenID     string
+	Kind        Kind
+	SubjectType string
+	SubjectID   string
+	OrgID       string
+	CreatedBy   string
+	ClientID    string
+	Resource    string
+	Scopes      Scopes
+	ExpiresAt   time.Time
+}
+
+// Satisfies reports whether the principal holds every required scope.
+func (p Principal) Satisfies(required ...Scope) bool {
+	for _, r := range required {
+		if !p.Scopes.Has(r) {
+			return false
+		}
+	}
+	return true
+}
+
+// Outcome is the reason a verification ended as it did. The set is closed,
+// so it is safe as a metric label.
+type Outcome string
+
+// Verify outcomes. docs/errors.md maps each to the error Verify returns.
+const (
+	OutcomeOK                Outcome = "ok"
+	OutcomeMalformed         Outcome = "malformed"
+	OutcomeKindRefused       Outcome = "kind_refused"
+	OutcomeUnknown           Outcome = "unknown"
+	OutcomeMismatch          Outcome = "mismatch"
+	OutcomeCorrupt           Outcome = "corrupt"
+	OutcomeRevoked           Outcome = "revoked"
+	OutcomeExpired           Outcome = "expired"
+	OutcomeSubjectRefused    Outcome = "subject_refused"
+	OutcomeInsufficientScope Outcome = "insufficient_scope"
+	OutcomeUnavailable       Outcome = "unavailable"
+	OutcomeCanceled          Outcome = "canceled"
+	OutcomeTouchFailed       Outcome = "touch_failed"
+)
+
+// Outcomes lists every outcome, for pre-creating metric series.
+func Outcomes() []Outcome {
+	return []Outcome{
+		OutcomeOK, OutcomeMalformed, OutcomeKindRefused, OutcomeUnknown, OutcomeMismatch, OutcomeCorrupt,
+		OutcomeRevoked, OutcomeExpired, OutcomeSubjectRefused, OutcomeInsufficientScope, OutcomeUnavailable,
+		OutcomeCanceled, OutcomeTouchFailed,
+	}
+}
+
+// VerifyEvent reports one verification. TokenID is set once the token
+// parsed; for OutcomeUnknown and OutcomeMismatch it is chosen by whoever
+// sent the token, so it must never become a metric label. A successful
+// verification whose last-used write failed reports OutcomeOK and then a
+// second event with OutcomeTouchFailed.
+type VerifyEvent struct {
+	Outcome Outcome
+	Kind    Kind
+	TokenID string
+}
+
+// Observer receives verification outcomes. symbolon never logs; this is how
+// a host counts, alerts and audits. Implementations must be fast and safe
+// for concurrent use.
+type Observer interface {
+	ObserveVerify(ctx context.Context, e VerifyEvent)
+}
+
+// EventType names a token change reported to Config.OnEvent.
+type EventType string
+
+// Token change events.
+const (
+	EventIssued     EventType = "issued"
+	EventRevoked    EventType = "revoked"
+	EventRevokedAll EventType = "revoked_all"
+	EventRotated    EventType = "rotated"
+)
+
+// Event is a token change. Config.OnEvent receives it inside the write
+// transaction; returning an error rolls the change back.
+type Event struct {
+	Type        EventType
+	TokenID     string
+	Kind        Kind
+	OrgID       string
+	SubjectType string
+	SubjectID   string
+	Actor       string
+	Reason      RevokeReason
+	ReplacedBy  string
+	// Count is the number of tokens EventRevokedAll revoked.
+	Count int64
+}
+
+// RevokeReason is why a token was revoked. The set is closed.
+type RevokeReason string
+
+// Revoke reasons. ReasonRotated is set by Rotate only.
+const (
+	ReasonUser        RevokeReason = "user"
+	ReasonAdmin       RevokeReason = "admin"
+	ReasonOffboarded  RevokeReason = "offboarded"
+	ReasonCompromised RevokeReason = "compromised"
+	ReasonRotated     RevokeReason = "rotated"
+)
+
+var callerReasons = map[RevokeReason]bool{ReasonUser: true, ReasonAdmin: true, ReasonOffboarded: true, ReasonCompromised: true}

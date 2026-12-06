@@ -1,0 +1,55 @@
+# golangci-lint configuration, schema v2 (ported from askur). errcheck,
+# govet, staticcheck, unused and ineffassign are on by default in v2.
+# `make lint` runs `golangci-lint config verify` first: `run` alone
+# tolerates unknown keys and stays green while checking less.
+version: "2"
+
+run:
+  tests: true
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
+
+linters:
+  enable:
+    - goconst
+    - misspell
+    - revive
+    # symbolon is an authentication library: gosec catches the injection,
+    # randomness and comparison mistakes that matter most here.
+    - gosec
+    - bodyclose
+    - errorlint
+    - noctx
+    - sqlclosecheck
+    - rowserrcheck
+  settings:
+    goconst:
+      min-len: 3
+      min-occurrences: 3
+  exclusions:
+    generated: lax
+    presets:
+      - comments
+      - common-false-positives
+      - legacy
+      - std-error-handling
+    rules:
+      - linters: [errcheck]
+        path: _test\.go
+        text: Error return value of `.*\.(Close|Rollback|Write)`
+      # Table-driven fixtures repeat literals by nature; the conformance
+      # suite is test code in a non-test file.
+      - linters: [goconst]
+        path: (_test\.go|internal/storetest/)
+      # Fake tokens and passwords in tests are the point.
+      - linters: [gosec]
+        path: _test\.go
+      - linters: [noctx]
+        path: _test\.go
+
+formatters:
+  enable:
+    - gofmt
+    - goimports

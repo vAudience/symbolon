@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fails if a file that must never be public is tracked or staged.
+# Purpose: fail when a maintainer-internal file is tracked or staged in this public repo.
 # This repo is public; maintainer-internal files belong in the private overlay (.private/).
 set -euo pipefail
 forbidden='^(CLAUDE(\.local)?\.md|\.claude(/.*)?|\.private(/.*)?|plans(/.*)?|memory(/.*)?|.*\.local\.yaml|\.env(\..*)?)$|(^|/)(CLAUDE\.md|\.claude/)'
