@@ -74,6 +74,20 @@ func TestNormaliseIP(t *testing.T) {
 	}
 }
 
+func TestRequestSource(t *testing.T) {
+	cases := map[string]string{
+		"192.0.2.1":            "192.0.2.1",
+		"2001:db8:1:2::1":      "2001:db8:1:2::/64",
+		"2001:db8:1:2:ffff::9": "2001:db8:1:2::/64",
+		"::1":                  "::/64",
+		"":                     "",
+		"garbage":              "",
+	}
+	for in, want := range cases {
+		assert.Equal(t, want, requestSource(in), in)
+	}
+}
+
 func FuzzClientIP(f *testing.F) {
 	for _, s := range []string{"192.0.2.1", "::ffff:10.0.0.1", "fe80::1%zone", "[::1]:80", "", "1.2.3.4\n"} {
 		f.Add(s)

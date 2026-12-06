@@ -18,7 +18,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     approval, so no secret is ever stored for pickup.
   - `PurgeDeviceGrants`
   - `NormaliseUserCode`
-  - a global pending cap (`ErrTooManyPending`)
+  - pending caps (`ErrTooManyPending`): global, and per source (an IPv4 address or an IPv6 /64)
+  - `Device.Scopes`, the scopes a device may request
+  - approvals and denials bound to the `GrantID` the approver was shown
+  - a wrong device code is refused before any write transaction
+  - a best-effort purge of long-expired grants on each start
 - `Config.KindLifetimes`: a per-kind maximum lifetime, applied by Issue, Rotate and approvals.
 - `Config.Device`: code lifetime, poll interval and pending cap.
 - Events `EventDeviceApproved` and `EventDeviceDenied`. `Event` gains `GrantID`, `ClientID` and

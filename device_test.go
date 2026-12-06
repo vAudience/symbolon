@@ -369,9 +369,13 @@ func TestStartDevice_PerAddressCapAndDeviceScopes(t *testing.T) {
 	require.NoError(t, from("::ffff:198.51.100.1"))
 	require.ErrorIs(t, from("198.51.100.1"), symbolon.ErrTooManyPending, "one address, normalised, fills its own cap")
 	require.NoError(t, from("198.51.100.2"), "another address is not affected")
-	for range 3 {
-		require.NoError(t, from(""), "grants without an address count only globally")
-	}
+	require.NoError(t, from("2001:db8:1:2::1"))
+	require.NoError(t, from("2001:db8:1:2:ffff::9"))
+	require.ErrorIs(t, from("2001:db8:1:2::77"), symbolon.ErrTooManyPending, "an IPv6 /64 is one source")
+	require.NoError(t, from("2001:db8:1:3::1"), "the next /64 is another source")
+	require.NoError(t, from(""))
+	require.NoError(t, from("not an address"))
+	require.ErrorIs(t, from(""), symbolon.ErrTooManyPending, "grants without an address share one source")
 	_, err := k.Service.StartDevice(ctx, symbolon.StartDeviceRequest{
 		ClientID: "c", Scopes: []symbolon.Scope{storetest.ScopeWrite},
 	})

@@ -13,6 +13,7 @@ CREATE TABLE symbolon_device_grants (
     scopes_requested TEXT NOT NULL,
     name_hint        TEXT,
     request_ip       TEXT,
+    request_source   TEXT NOT NULL,
     org_id           TEXT,
     subject_type     TEXT,
     subject_id       TEXT,
@@ -30,4 +31,7 @@ CREATE TABLE symbolon_device_grants (
 -- At most one pending grant per user code: a collision makes StartDevice
 -- draw a new code instead of letting one approval match two devices.
 CREATE UNIQUE INDEX symbolon_device_grants_user_code ON symbolon_device_grants (user_code_hash) WHERE status = 'pending';
+-- The per-source cap counts pending grants of one source (an IPv4 address,
+-- an IPv6 /64, or '' for grants started without an address).
+CREATE INDEX symbolon_device_grants_source ON symbolon_device_grants (request_source) WHERE status = 'pending';
 CREATE INDEX symbolon_device_grants_expires ON symbolon_device_grants (expires_at);

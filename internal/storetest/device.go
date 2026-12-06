@@ -27,6 +27,47 @@ func runDevice(t *testing.T, open func(t *testing.T) Harness) {
 	t.Run("DeviceConcurrentPollsMintOnce", func(t *testing.T) { testDeviceConcurrentPoll(t, open(t)) })
 	t.Run("DeviceOnEventIsAtomic", func(t *testing.T) { testDeviceOnEventAtomic(t, open(t)) })
 	t.Run("DevicePurge", func(t *testing.T) { testDevicePurge(t, open(t)) })
+	t.Run("DevicePendingPerSource", func(t *testing.T) { testDevicePendingPerSource(t, open(t)) })
+}
+
+// testDevicePendingPerSource: the per-source count sees only pending,
+// unexpired grants of that exact source.
+func testDevicePendingPerSource(t *testing.T, h Harness) {
+	st := newStore(t, h)
+	live := Epoch.Add(10 * time.Minute)
+	rows := []symbolon.DeviceRecord{
+		pendingDevice("src1", strings.Repeat("01", 32), live),
+		pendingDevice("src2", strings.Repeat("02", 32), live),
+		pendingDevice("src3", strings.Repeat("03", 32), Epoch.Add(-time.Minute)), // expired
+		pendingDevice("src4", strings.Repeat("04", 32), live),
+		pendingDevice("src5", strings.Repeat("05", 32), live),
+	}
+	sources := []string{"2001:db8::/64", "2001:db8::/64", "2001:db8::/64", "192.0.2.1", ""}
+	for i := range rows {
+		rows[i].RequestSource = sources[i]
+	}
+	rows[1].Status = symbolon.DeviceStatusDenied
+	require.NoError(t, deviceTx(t, st, func(ctx context.Context, tx symbolon.DeviceStoreTx) error {
+		for _, r := range rows {
+			if err := tx.InsertDevice(ctx, r); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	count := func(src string) int64 {
+		var n int64
+		require.NoError(t, deviceTx(t, st, func(ctx context.Context, tx symbolon.DeviceStoreTx) error {
+			var err error
+			n, err = tx.CountPendingDevicesFrom(ctx, src, Epoch)
+			return err
+		}))
+		return n
+	}
+	assert.Equal(t, int64(1), count("2001:db8::/64"), "denied and expired grants do not count")
+	assert.Equal(t, int64(1), count("192.0.2.1"))
+	assert.Equal(t, int64(1), count(""), "the no-address source is a source")
+	assert.Equal(t, int64(0), count("198.51.100.1"))
 }
 
 func deviceTx(t *testing.T, st *sqlstore.Store, fn func(ctx context.Context, tx symbolon.DeviceStoreTx) error) error {
@@ -45,7 +86,7 @@ func fullDevice(id string) symbolon.DeviceRecord {
 	return symbolon.DeviceRecord{
 		ID: id, HashAlg: symbolon.HashAlgSHA256, DeviceCodeHash: strings.Repeat("ab", 32),
 		UserCodeHash: strings.Repeat("cd", 32), Status: symbolon.DeviceStatusConsumed, ClientID: "cli",
-		ScopesRequested: "items:read items:write", NameHint: "ünïcode-host", RequestIP: "192.0.2.9",
+		ScopesRequested: "items:read items:write", NameHint: "ünïcode-host", RequestIP: "192.0.2.9", RequestSource: "192.0.2.9",
 		OrgID: OrgA, SubjectType: UserType, SubjectID: UserA, DecidedBy: UserA, ScopesApproved: "items:read",
 		TokenName: "laptop", TokenExpiresAt: &tokExp, DecidedAt: &decided, IntervalS: 10, LastPollAt: &polled,
 		CreatedAt: Epoch, ExpiresAt: Epoch.Add(10 * time.Minute), TokenID: "AAAAAAAAAAAA",

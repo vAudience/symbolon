@@ -15,9 +15,13 @@ storage. The host provides the HTTP endpoints, the login and the approval page.
 2. The device polls the host's token endpoint. The host calls `PollDevice` with the device code.
    Until someone decides, it gets `ErrAuthorizationPending`.
 3. The person opens the host's approval page and signs in. The host calls `LookupUserCode` and
-   shows the request: client, name hint, address, age and scopes.
+   shows the request: client, name hint, address, age and scopes. Call it only for signed-in
+   people, because the result names the device's address.
 4. The person approves or denies. The host calls `ApproveDevice` (the subject, the token name,
-   scopes that are a subset of those requested, the token expiry) or `DenyDevice`.
+   scopes that are a subset of those requested, the token expiry) or `DenyDevice`. Both take the
+   user code **and** the `GrantID` the page showed. A code that now belongs to another grant
+   (the shown one expired and the code was drawn again) is refused as `ErrNotFound`, so a person
+   never approves a request they did not see.
 5. The device's next poll after an approval returns the token, a `KindAgent` token owned by the
    approving subject. It is minted at that moment and returned once. After a denial the poll
    gets `ErrAccessDenied`.
@@ -32,6 +36,16 @@ storage. The host provides the HTTP endpoints, the login and the approval page.
 | `Device.CodeLifetime`        | 10 minutes | 1 min to 1 h   | how long both codes stay usable                 |
 | `Device.Interval`            | 5 s        | 1 s to 60 s, whole seconds | the minimum time between polls      |
 | `Device.MaxPending`          | 1000       | ≥ 1            | pending grants across the service               |
+| `Device.MaxPendingPerIP`     | 10         | ≥ 1            | pending grants of one source (below)            |
+| `Device.Scopes`              | all of `Config.Scopes` | a subset of `Config.Scopes` | the scopes a device may request |
+
+- **A source** is an IPv4 address or an IPv6 /64, because one host or site usually holds a whole
+  /64. Grants started without an address share one source, so a host that fails to resolve
+  addresses is capped rather than unlimited. Clients behind one NAT share a budget; raise the
+  cap for such hosts.
+- **`Device.Scopes`** is opt-in: empty means every configured scope. An unauthenticated client
+  picks what it requests, so list only what devices need and keep administrative scopes out.
+- **`KindLifetimes[KindDevice]`** is refused: a device code lives `CodeLifetime`.
 
 The `Store` must implement `DeviceStore` (and its transactions `DeviceStoreTx`), as
 `*sqlstore.Store` does. Without either of the two formats or a device-capable store, every device
@@ -78,10 +92,16 @@ address. The user code is built for typing, not for withstanding unlimited guess
   the second sees the first's timestamp and gets `slow_down`.
 - **Each `slow_down`** adds 5 s to the stored interval, up to 60 s, and records the poll. A
   client that keeps polling too early keeps getting `slow_down`.
+- **A wrong device code** is refused on the read path, before any write transaction, so guessing
+  never takes the write lock. Each guess still costs one read, so hosts must rate-limit the token
+  endpoint.
 - **A grace of one second** forgives a poll that arrives slightly early through network jitter.
 - **The exchange** inserts the token and marks the grant `consumed` with a guarded UPDATE in the
   same transaction. Of concurrent exchanges exactly one keeps its token; the others roll back
   and get `invalid_grant`. A replayed device code never yields a second token.
+- **The token is returned once.** If the response carrying it is lost (a dropped connection), the
+  grant is already consumed, and the device must start a new grant. The orphaned token stays
+  valid until revoked, so hosts should list agent tokens where people can revoke them.
 
 ## Decisions
 
@@ -90,7 +110,8 @@ address. The user code is built for typing, not for withstanding unlimited guess
   code, an expired grant and an already decided one.
 - **Approved scopes** must be in the service's scope set and a subset of the requested scopes;
   otherwise the call fails with `RequestError{Field: "Scopes"}`.
-- **The token expiry** is bounded by the agent kind's lifetime.
+- **The token expiry** is bounded by the agent kind's lifetime when approved, and clamped again
+  to that lifetime at the exchange.
 
 ## Events
 
@@ -110,6 +131,12 @@ refused issue stores no token and leaves the grant approved.
 `PurgeDeviceGrants(ctx, before)` deletes grants, in every state, that expired before `before`.
 Run it from a periodic job. The tokens that grants were exchanged for are not affected.
 
-`StartDevice` refuses with `ErrTooManyPending` once `Device.MaxPending` grants are pending. On
+`StartDevice` first deletes up to 16 grants that expired over an hour ago, in a transaction of
+its own. This is best-effort: a failure, such as a PostgreSQL deadlock between two starts purging
+overlapping batches, is dropped. It keeps the table bounded between purges, but it does not
+replace `PurgeDeviceGrants`.
+
+`StartDevice` refuses with `ErrTooManyPending` once `Device.MaxPending` grants are pending, or the
+request's source holds `Device.MaxPendingPerIP`. On
 SQLite the count is exact. On PostgreSQL, concurrent starts may overshoot it by the number running
 at once, which bounds growth just the same.

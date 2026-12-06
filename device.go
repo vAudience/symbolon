@@ -79,9 +79,10 @@ type DeviceConfig struct {
 	// unauthenticated caller cannot fill the table. Zero means
 	// DefaultDeviceMaxPending.
 	MaxPending int
-	// MaxPendingPerIP bounds the pending grants started from one address.
-	// Zero means DefaultDeviceMaxPendingPerIP. Grants started without an
-	// address count only against MaxPending.
+	// MaxPendingPerIP bounds the pending grants of one source: an IPv4
+	// address or an IPv6 /64. Grants started without an address share one
+	// source. Clients behind one NAT share a budget: raise it for such
+	// hosts. Zero means DefaultDeviceMaxPendingPerIP.
 	MaxPendingPerIP int
 	// Scopes are the scopes a device may ask for, a subset of
 	// Config.Scopes. Empty means all of them. An unauthenticated client
@@ -230,10 +231,11 @@ func (s *Service) devicePrefixes() (device, agent string, err error) {
 
 // StartDevice begins a device authorization grant and returns the codes.
 // It refuses with ErrTooManyPending when the service already holds
-// DeviceConfig.MaxPending pending grants, or the address already started
-// DeviceConfig.MaxPendingPerIP. Hosts must also rate-limit it per address
-// and client: the caps are a backstop. It deletes a few grants that
-// expired over an hour ago as it goes; PurgeDeviceGrants does the rest. The count is exact on SQLite
+// DeviceConfig.MaxPending pending grants, or the request's source (IPv4
+// address, IPv6 /64) already holds DeviceConfig.MaxPendingPerIP. Hosts
+// must also rate-limit it per address and client: the caps are a backstop.
+// It first deletes a few grants that expired over an hour ago
+// (best-effort); PurgeDeviceGrants does the rest. The count is exact on SQLite
 // (one writer); on PostgreSQL concurrent starts may overshoot it by the
 // number running at once, which bounds growth just the same.
 func (s *Service) StartDevice(ctx context.Context, req StartDeviceRequest) (DeviceAuthorization, error) {
@@ -266,6 +268,8 @@ func (s *Service) StartDevice(ctx context.Context, req StartDeviceRequest) (Devi
 		ScopesRequested: scopes.String(), NameHint: req.NameHint, RequestIP: normaliseIP(req.RequestIP),
 		IntervalS: int(interval / time.Second), CreatedAt: now, ExpiresAt: now.Add(s.cfg.Device.CodeLifetime),
 	}
+	rec.RequestSource = requestSource(rec.RequestIP)
+	s.autoPurgeDevices(ctx, now)
 	for attempt := 0; ; attempt++ {
 		id, raw, err := newToken(s.cfg.Rand, devicePrefix)
 		if err != nil {
@@ -281,9 +285,6 @@ func (s *Service) StartDevice(ctx context.Context, req StartDeviceRequest) (Devi
 			if err != nil {
 				return err
 			}
-			if _, err := dtx.PurgeExpiredDevices(ctx, now.Add(-deviceAutoPurgeGrace), deviceAutoPurgeBatch); err != nil {
-				return err
-			}
 			n, err := dtx.CountPendingDevices(ctx, now)
 			if err != nil {
 				return err
@@ -291,14 +292,12 @@ func (s *Service) StartDevice(ctx context.Context, req StartDeviceRequest) (Devi
 			if n >= int64(s.cfg.Device.MaxPending) {
 				return ErrTooManyPending
 			}
-			if rec.RequestIP != "" {
-				n, err := dtx.CountPendingDevicesFrom(ctx, rec.RequestIP, now)
-				if err != nil {
-					return err
-				}
-				if n >= int64(s.cfg.Device.MaxPendingPerIP) {
-					return ErrTooManyPending
-				}
+			n, err = dtx.CountPendingDevicesFrom(ctx, rec.RequestSource, now)
+			if err != nil {
+				return err
+			}
+			if n >= int64(s.cfg.Device.MaxPendingPerIP) {
+				return ErrTooManyPending
 			}
 			return dtx.InsertDevice(ctx, rec)
 		})
@@ -315,6 +314,23 @@ func (s *Service) StartDevice(ctx context.Context, req StartDeviceRequest) (Devi
 			ExpiresAt: rec.ExpiresAt, Interval: interval,
 		}, nil
 	}
+}
+
+// autoPurgeDevices deletes a few grants that expired over an hour ago, in
+// its own transaction before StartDevice's: a refused start (at a cap,
+// during a flood) still commits the cleanup. It is best-effort. A failure,
+// such as a PostgreSQL deadlock between two starts purging overlapping
+// batches, is dropped: PurgeDeviceGrants is the real housekeeping and the
+// start that follows reports any outage itself.
+func (s *Service) autoPurgeDevices(ctx context.Context, now time.Time) {
+	_ = s.cfg.Store.Write(ctx, func(ctx context.Context, tx StoreTx) error {
+		dtx, err := deviceTx(tx)
+		if err != nil {
+			return err
+		}
+		_, err = dtx.PurgeExpiredDevices(ctx, now.Add(-deviceAutoPurgeGrace), deviceAutoPurgeBatch)
+		return err
+	})
 }
 
 // LookupUserCode returns the pending, unexpired grant for a user code, for

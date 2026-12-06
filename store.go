@@ -127,6 +127,9 @@ type DeviceRecord struct {
 	ScopesRequested string
 	NameHint        string
 	RequestIP       string
+	// RequestSource is the bucket the per-source cap counts: the IPv4
+	// address, the IPv6 /64, or "" when the host passed no address.
+	RequestSource string
 	// Set by the decision.
 	OrgID          string
 	SubjectType    string
@@ -184,9 +187,9 @@ type DeviceStoreTx interface {
 	InsertDevice(ctx context.Context, r DeviceRecord) error
 	// CountPendingDevices counts pending, unexpired grants.
 	CountPendingDevices(ctx context.Context, now time.Time) (int64, error)
-	// CountPendingDevicesFrom counts pending, unexpired grants started
-	// from one (normalised) address.
-	CountPendingDevicesFrom(ctx context.Context, requestIP string, now time.Time) (int64, error)
+	// CountPendingDevicesFrom counts pending, unexpired grants of one
+	// request source (DeviceRecord.RequestSource).
+	CountPendingDevicesFrom(ctx context.Context, source string, now time.Time) (int64, error)
 	// PurgeExpiredDevices deletes at most limit grants that expired before
 	// the given time and returns how many it deleted.
 	PurgeExpiredDevices(ctx context.Context, before time.Time, limit int) (int64, error)

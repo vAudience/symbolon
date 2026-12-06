@@ -20,12 +20,12 @@ var (
 //
 //nolint:gosec // G101: column names, among them device_code_hash
 const deviceColumns = `id, hash_alg, device_code_hash, user_code_hash, status, client_id, scopes_requested,
-    name_hint, request_ip, org_id, subject_type, subject_id, decided_by, scopes_approved, token_name,
+    name_hint, request_ip, request_source, org_id, subject_type, subject_id, decided_by, scopes_approved, token_name,
     token_expires_at, decided_at, interval_s, last_poll_at, created_at, expires_at, token_id`
 
 const (
 	sqlInsertDevice = `INSERT INTO symbolon_device_grants (` + deviceColumns + `)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)
 ON CONFLICT DO NOTHING`
 
 	sqlGetDevice = `SELECT ` + deviceColumns + ` FROM symbolon_device_grants WHERE id = $1`
@@ -39,7 +39,7 @@ WHERE user_code_hash = $1 AND status = 'pending' AND expires_at > $2`
 WHERE status = 'pending' AND expires_at > $1`
 
 	sqlCountPendingDevicesFrom = `SELECT COUNT(*) FROM symbolon_device_grants
-WHERE status = 'pending' AND expires_at > $1 AND request_ip = $2`
+WHERE status = 'pending' AND expires_at > $1 AND request_source = $2`
 
 	// Bounded, so the opportunistic purge in StartDevice costs little.
 	sqlPurgeExpiredDevices = `DELETE FROM symbolon_device_grants WHERE id IN (
@@ -80,7 +80,7 @@ func scanDevice(row rowScanner) (symbolon.DeviceRecord, error) {
 		created, expires                                           dbTime
 	)
 	err := row.Scan(&r.ID, &r.HashAlg, &r.DeviceCodeHash, &r.UserCodeHash, &status, &r.ClientID, &r.ScopesRequested,
-		&hint, &ip, &org, &subType, &subID, &decidedBy, &scopes, &name,
+		&hint, &ip, &r.RequestSource, &org, &subType, &subID, &decidedBy, &scopes, &name,
 		&tokenExp, &decided, &r.IntervalS, &lastPoll, &created, &expires, &tk)
 	if errors.Is(err, sql.ErrNoRows) {
 		return symbolon.DeviceRecord{}, symbolon.ErrNotFound
@@ -118,7 +118,7 @@ func (s *Store) PurgeDevices(ctx context.Context, before time.Time) (int64, erro
 func (t storeTx) InsertDevice(ctx context.Context, r symbolon.DeviceRecord) error {
 	res, err := t.ex.ExecContext(ctx, sqlInsertDevice,
 		r.ID, r.HashAlg, r.DeviceCodeHash, r.UserCodeHash, string(r.Status), r.ClientID, r.ScopesRequested,
-		optText(r.NameHint), optText(r.RequestIP), optText(r.OrgID), optText(r.SubjectType), optText(r.SubjectID),
+		optText(r.NameHint), optText(r.RequestIP), r.RequestSource, optText(r.OrgID), optText(r.SubjectType), optText(r.SubjectID),
 		optText(r.DecidedBy), optText(r.ScopesApproved), optText(r.TokenName),
 		optTime(r.TokenExpiresAt), optTime(r.DecidedAt), r.IntervalS, optTime(r.LastPollAt),
 		dbTime(r.CreatedAt), dbTime(r.ExpiresAt), optText(r.TokenID))
@@ -141,9 +141,9 @@ func (t storeTx) CountPendingDevices(ctx context.Context, now time.Time) (int64,
 	return n, err
 }
 
-func (t storeTx) CountPendingDevicesFrom(ctx context.Context, requestIP string, now time.Time) (int64, error) {
+func (t storeTx) CountPendingDevicesFrom(ctx context.Context, source string, now time.Time) (int64, error) {
 	var n int64
-	err := t.ex.QueryRowContext(ctx, sqlCountPendingDevicesFrom, dbTime(now), requestIP).Scan(&n)
+	err := t.ex.QueryRowContext(ctx, sqlCountPendingDevicesFrom, dbTime(now), source).Scan(&n)
 	return n, err
 }
 

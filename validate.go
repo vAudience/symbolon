@@ -121,3 +121,22 @@ func normaliseIP(s string) string {
 	}
 	return a.Unmap().WithZone("").String()
 }
+
+// ipv6SourceBits is the IPv6 prefix one source spans: a single host or
+// site usually holds a whole /64, so a cap per /128 would cap nothing.
+const ipv6SourceBits = 64
+
+// requestSource is the bucket a normalised address counts against: the
+// IPv4 address itself, the IPv6 /64, or "" for no address (one shared
+// bucket, so a host that fails to resolve addresses is capped, not
+// unlimited).
+func requestSource(ip string) string {
+	a, err := netip.ParseAddr(ip)
+	if err != nil {
+		return ""
+	}
+	if a.Is4() {
+		return a.String()
+	}
+	return netip.PrefixFrom(a, ipv6SourceBits).Masked().String()
+}
