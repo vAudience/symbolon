@@ -61,6 +61,7 @@ const (
 	cfgKindLifetimes    = "KindLifetimes"
 	cfgDevice           = "Device"
 	cfgDeviceStore      = "Store.Device"
+	cfgDeviceScopes     = "Device.Scopes"
 )
 
 // Config configures a Service.
@@ -115,6 +116,8 @@ type Service struct {
 	cfg     Config
 	formats formatSet
 	allowed map[Scope]bool
+	// deviceScopes is what a device may request (DeviceConfig.Scopes).
+	deviceScopes map[Scope]bool
 	// touching holds the ids whose last-used write is in flight, so a hot
 	// token behind a slow writer gets one write, not one per request.
 	touching sync.Map
@@ -145,7 +148,7 @@ func New(cfg Config) (*Service, error) {
 		return nil, invalidConfig(cfgMaxLifetime)
 	}
 	for k, d := range cfg.KindLifetimes {
-		if !knownKinds[k] || d <= 0 {
+		if !knownKinds[k] || k == KindDevice || d <= 0 {
 			return nil, invalidConfig(cfgKindLifetimes)
 		}
 	}
@@ -167,7 +170,12 @@ func New(cfg Config) (*Service, error) {
 	if cfg.Rand == nil {
 		cfg.Rand = rand.Reader
 	}
-	return &Service{cfg: cfg, formats: fs, allowed: allowed, touchSlots: make(chan struct{}, maxTouchesInFlight)}, nil
+	devScopes, err := deviceScopes(cfg.Device, allowed)
+	if err != nil {
+		return nil, err
+	}
+	return &Service{cfg: cfg, formats: fs, allowed: allowed, deviceScopes: devScopes,
+		touchSlots: make(chan struct{}, maxTouchesInFlight)}, nil
 }
 
 func (s *Service) now() time.Time { return s.cfg.Clock().UTC().Truncate(timePrecision) }

@@ -167,6 +167,10 @@ type DeviceStore interface {
 	// DeviceByUserCode reads the pending, unexpired grant with this user
 	// code hash, on the read path. None is ErrNotFound.
 	DeviceByUserCode(ctx context.Context, userCodeHash string, now time.Time) (DeviceRecord, error)
+	// GetDevice reads one grant by its bare id, on the read path, so a
+	// poll with a wrong code never takes the write lock. None is
+	// ErrNotFound.
+	GetDevice(ctx context.Context, id string) (DeviceRecord, error)
 	// PurgeDevices deletes grants that expired before the given time and
 	// returns how many it deleted.
 	PurgeDevices(ctx context.Context, before time.Time) (int64, error)
@@ -180,6 +184,12 @@ type DeviceStoreTx interface {
 	InsertDevice(ctx context.Context, r DeviceRecord) error
 	// CountPendingDevices counts pending, unexpired grants.
 	CountPendingDevices(ctx context.Context, now time.Time) (int64, error)
+	// CountPendingDevicesFrom counts pending, unexpired grants started
+	// from one (normalised) address.
+	CountPendingDevicesFrom(ctx context.Context, requestIP string, now time.Time) (int64, error)
+	// PurgeExpiredDevices deletes at most limit grants that expired before
+	// the given time and returns how many it deleted.
+	PurgeExpiredDevices(ctx context.Context, before time.Time, limit int) (int64, error)
 	// GetDevice reads one grant by its bare id. None is ErrNotFound.
 	GetDevice(ctx context.Context, id string) (DeviceRecord, error)
 	// DeviceByUserCode is Store.DeviceByUserCode inside the transaction.
@@ -193,7 +203,8 @@ type DeviceStoreTx interface {
 	// another poll came first or the device polls too fast.
 	PollDevice(ctx context.Context, id string, intervalS int, notAfter, at time.Time) (int64, error)
 	// SlowDownDevice adds stepS to the interval, capped at maxS, and
-	// records the poll at the given time.
+	// records the poll at the given time unless a later poll is already
+	// recorded.
 	SlowDownDevice(ctx context.Context, id string, stepS, maxS int, at time.Time) error
 	// ConsumeDevice marks an approved, unexpired grant consumed by the
 	// token and returns how many rows changed (0 or 1).

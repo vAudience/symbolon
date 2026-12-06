@@ -193,6 +193,14 @@ func testDevicePollGuards(t *testing.T, h Harness) {
 		assert.Equal(t, 60, g.IntervalS, "slow_down is capped")
 		require.NotNil(t, g.LastPollAt)
 		assert.True(t, g.LastPollAt.Equal(t0.Add(6*time.Second)), "slow_down records the poll")
+		if err := tx.SlowDownDevice(ctx, "pollguard001", 5, 60, t0.Add(time.Second)); err != nil {
+			return err
+		}
+		g, err = tx.GetDevice(ctx, "pollguard001")
+		if err != nil {
+			return err
+		}
+		assert.True(t, g.LastPollAt.Equal(t0.Add(6*time.Second)), "a stale slow_down never moves the last poll back")
 		return nil
 	}))
 }
@@ -220,8 +228,8 @@ func startDevice(t *testing.T, k Kit, mod func(*symbolon.StartDeviceRequest)) de
 func (f deviceFlow) approve(t *testing.T, mod func(*symbolon.ApproveDeviceRequest)) (symbolon.DeviceRequest, error) {
 	t.Helper()
 	req := symbolon.ApproveDeviceRequest{
-		UserCode: f.auth.UserCode, OrgID: OrgA, SubjectType: UserType, SubjectID: UserA, Actor: UserA,
-		Name: "build-box", Scopes: []symbolon.Scope{ScopeRead}, ExpiresAt: f.k.Clock.Now().Add(30 * 24 * time.Hour),
+		UserCode: f.auth.UserCode, GrantID: f.auth.GrantID, OrgID: OrgA, SubjectType: UserType, SubjectID: UserA,
+		Actor: UserA, Name: "build-box", Scopes: []symbolon.Scope{ScopeRead}, ExpiresAt: f.k.Clock.Now().Add(30 * 24 * time.Hour),
 	}
 	if mod != nil {
 		mod(&req)
@@ -312,7 +320,7 @@ func testDeviceConcurrentDecide(t *testing.T, h Harness) {
 				return
 			}
 			_, results[i] = k.Service.DenyDevice(context.Background(), symbolon.DenyDeviceRequest{
-				UserCode: f.auth.UserCode, OrgID: OrgA, SubjectID: UserA, Actor: UserA,
+				UserCode: f.auth.UserCode, GrantID: f.auth.GrantID, OrgID: OrgA, SubjectID: UserA, Actor: UserA,
 			})
 		}()
 	}

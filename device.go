@@ -18,6 +18,9 @@ const (
 	DefaultDeviceCodeLifetime = 10 * time.Minute
 	DefaultDeviceInterval     = 5 * time.Second
 	DefaultDeviceMaxPending   = 1000
+	// DefaultDeviceMaxPendingPerIP bounds the pending grants one address
+	// may start, so one source cannot fill the global cap.
+	DefaultDeviceMaxPendingPerIP = 10
 	// DeviceSlowDownStep is what a too-early poll adds to the interval
 	// (RFC 8628 §3.5).
 	DeviceSlowDownStep = 5 * time.Second
@@ -49,6 +52,11 @@ const (
 	// that sleeps exactly the interval sees network jitter, and a slow_down
 	// for 50 ms would punish it with five more seconds.
 	devicePollGrace = time.Second
+	// deviceAutoPurgeGrace keeps an expired grant this long, so its device
+	// still hears expired_token rather than invalid_grant; StartDevice
+	// deletes older ones as it goes (deviceAutoPurgeBatch at a time).
+	deviceAutoPurgeGrace = time.Hour
+	deviceAutoPurgeBatch = 16
 )
 
 // fieldNameHint names StartDeviceRequest.NameHint in RequestError.
@@ -71,6 +79,14 @@ type DeviceConfig struct {
 	// unauthenticated caller cannot fill the table. Zero means
 	// DefaultDeviceMaxPending.
 	MaxPending int
+	// MaxPendingPerIP bounds the pending grants started from one address.
+	// Zero means DefaultDeviceMaxPendingPerIP. Grants started without an
+	// address count only against MaxPending.
+	MaxPendingPerIP int
+	// Scopes are the scopes a device may ask for, a subset of
+	// Config.Scopes. Empty means all of them. An unauthenticated client
+	// picks what it requests, so keep administrative scopes out.
+	Scopes []Scope
 }
 
 func (d *DeviceConfig) normalise() error {
@@ -83,12 +99,31 @@ func (d *DeviceConfig) normalise() error {
 	if d.MaxPending == 0 {
 		d.MaxPending = DefaultDeviceMaxPending
 	}
+	if d.MaxPendingPerIP == 0 {
+		d.MaxPendingPerIP = DefaultDeviceMaxPendingPerIP
+	}
 	if d.CodeLifetime < time.Minute || d.CodeLifetime > MaxDeviceCodeLifetime ||
 		d.Interval < time.Second || d.Interval > MaxDeviceInterval || d.Interval%time.Second != 0 ||
-		d.MaxPending < 0 {
+		d.MaxPending < 0 || d.MaxPendingPerIP < 0 {
 		return invalidConfig(cfgDevice)
 	}
 	return nil
+}
+
+// deviceScopes is the set a device may request: DeviceConfig.Scopes, or
+// every configured scope.
+func deviceScopes(d DeviceConfig, allowed map[Scope]bool) (map[Scope]bool, error) {
+	if len(d.Scopes) == 0 {
+		return allowed, nil
+	}
+	out := make(map[Scope]bool, len(d.Scopes))
+	for _, sc := range d.Scopes {
+		if !allowed[sc] {
+			return nil, invalidConfig(cfgDeviceScopes)
+		}
+		out[sc] = true
+	}
+	return out, nil
 }
 
 // StartDeviceRequest begins a device authorization. It comes from an
@@ -133,7 +168,11 @@ type DeviceRequest struct {
 // ApproveDeviceRequest approves a pending grant for a subject. The token
 // the device then receives is a KindAgent token owned by the subject.
 type ApproveDeviceRequest struct {
-	UserCode    string
+	UserCode string
+	// GrantID is the grant LookupUserCode showed the approver. The
+	// approval applies only to that grant, never to another one that
+	// happens to hold the same code by then.
+	GrantID     string
 	OrgID       string
 	SubjectType string
 	SubjectID   string
@@ -150,7 +189,9 @@ type ApproveDeviceRequest struct {
 
 // DenyDeviceRequest denies a pending grant.
 type DenyDeviceRequest struct {
-	UserCode  string
+	UserCode string
+	// GrantID is the grant LookupUserCode showed, as in ApproveDevice.
+	GrantID   string
 	OrgID     string
 	SubjectID string
 	Actor     string
@@ -189,7 +230,10 @@ func (s *Service) devicePrefixes() (device, agent string, err error) {
 
 // StartDevice begins a device authorization grant and returns the codes.
 // It refuses with ErrTooManyPending when the service already holds
-// DeviceConfig.MaxPending pending grants. The count is exact on SQLite
+// DeviceConfig.MaxPending pending grants, or the address already started
+// DeviceConfig.MaxPendingPerIP. Hosts must also rate-limit it per address
+// and client: the caps are a backstop. It deletes a few grants that
+// expired over an hour ago as it goes; PurgeDeviceGrants does the rest. The count is exact on SQLite
 // (one writer); on PostgreSQL concurrent starts may overshoot it by the
 // number running at once, which bounds growth just the same.
 func (s *Service) StartDevice(ctx context.Context, req StartDeviceRequest) (DeviceAuthorization, error) {
@@ -206,6 +250,11 @@ func (s *Service) StartDevice(ctx context.Context, req StartDeviceRequest) (Devi
 	scopes, err := s.checkScopes(req.Scopes)
 	if err != nil {
 		return DeviceAuthorization{}, err
+	}
+	for _, sc := range scopes {
+		if !s.deviceScopes[sc] {
+			return DeviceAuthorization{}, invalidField(fieldScopes)
+		}
 	}
 	if req.NameHint != "" && !validText(req.NameHint, 1, MaxNameHintRunes) {
 		return DeviceAuthorization{}, invalidField(fieldNameHint)
@@ -232,12 +281,24 @@ func (s *Service) StartDevice(ctx context.Context, req StartDeviceRequest) (Devi
 			if err != nil {
 				return err
 			}
+			if _, err := dtx.PurgeExpiredDevices(ctx, now.Add(-deviceAutoPurgeGrace), deviceAutoPurgeBatch); err != nil {
+				return err
+			}
 			n, err := dtx.CountPendingDevices(ctx, now)
 			if err != nil {
 				return err
 			}
 			if n >= int64(s.cfg.Device.MaxPending) {
 				return ErrTooManyPending
+			}
+			if rec.RequestIP != "" {
+				n, err := dtx.CountPendingDevicesFrom(ctx, rec.RequestIP, now)
+				if err != nil {
+					return err
+				}
+				if n >= int64(s.cfg.Device.MaxPendingPerIP) {
+					return ErrTooManyPending
+				}
 			}
 			return dtx.InsertDevice(ctx, rec)
 		})
@@ -257,7 +318,8 @@ func (s *Service) StartDevice(ctx context.Context, req StartDeviceRequest) (Devi
 }
 
 // LookupUserCode returns the pending, unexpired grant for a user code, for
-// the approval page. The code is normalised first (case, separators and
+// the approval page. Call it for signed-in people only: the result names
+// the starting device's address. The code is normalised first (case, separators and
 // spaces do not matter). Anything else, malformed codes included, is
 // ErrNotFound. Hosts must rate-limit callers: the code space is meant for
 // typing, not for resisting unbounded guessing.
@@ -289,7 +351,8 @@ func (s *Service) ApproveDevice(ctx context.Context, req ApproveDeviceRequest) (
 		return DeviceRequest{}, err
 	}
 	code, ok := NormaliseUserCode(req.UserCode)
-	if !ok {
+	grantID, okID := bareDeviceID(req.GrantID)
+	if !ok || !okID {
 		return DeviceRequest{}, ErrNotFound
 	}
 	if !subjectTypePattern.MatchString(req.SubjectType) {
@@ -322,6 +385,9 @@ func (s *Service) ApproveDevice(ctx context.Context, req ApproveDeviceRequest) (
 		rec, err := dtx.DeviceByUserCode(ctx, hashUserCode(code), now)
 		if err != nil {
 			return err
+		}
+		if !sameID(rec.ID, grantID) {
+			return ErrNotFound
 		}
 		requested, ok := parseStoredScopes(rec.ScopesRequested)
 		if !ok {
@@ -364,11 +430,15 @@ func (s *Service) DenyDevice(ctx context.Context, req DenyDeviceRequest) (Device
 		return DeviceRequest{}, err
 	}
 	code, ok := NormaliseUserCode(req.UserCode)
-	if !ok {
+	grantID, okID := bareDeviceID(req.GrantID)
+	if !ok || !okID {
 		return DeviceRequest{}, ErrNotFound
 	}
 	if err := s.checkManage(req.OrgID, req.SubjectID, req.Actor); err != nil {
 		return DeviceRequest{}, err
+	}
+	if req.SubjectID == "" {
+		return DeviceRequest{}, invalidField(fieldSubjectID)
 	}
 	now := s.now()
 	var out DeviceRequest
@@ -380,6 +450,9 @@ func (s *Service) DenyDevice(ctx context.Context, req DenyDeviceRequest) (Device
 		rec, err := dtx.DeviceByUserCode(ctx, hashUserCode(code), now)
 		if err != nil {
 			return err
+		}
+		if !sameID(rec.ID, grantID) {
+			return ErrNotFound
 		}
 		n, err := dtx.DecideDevice(ctx, DeviceDecision{
 			ID: rec.ID, Status: DeviceStatusDenied, OrgID: req.OrgID, SubjectID: req.SubjectID,
@@ -421,6 +494,22 @@ func (s *Service) PollDevice(ctx context.Context, deviceCode string) (Issued, er
 	if !ok || pt.kind != KindDevice {
 		return Issued{}, ErrInvalidGrant
 	}
+	// The read path proves the code first: a guessed code (its checksum is
+	// public) never takes the write lock.
+	ds, _ := s.deviceStore()
+	pre, err := ds.GetDevice(ctx, pt.id)
+	switch {
+	case errors.Is(err, ErrNotFound):
+		return Issued{}, ErrInvalidGrant
+	case err != nil:
+		return Issued{}, s.writeErr(ctx, err)
+	}
+	if matched, err := deviceCodeMatches(pre, pt.raw); err != nil || !matched {
+		if err != nil {
+			return Issued{}, ErrUnavailable
+		}
+		return Issued{}, ErrInvalidGrant
+	}
 	now := s.now()
 	var (
 		out     Record
@@ -442,12 +531,11 @@ func (s *Service) PollDevice(ctx context.Context, deviceCode string) (Issued, er
 			return err
 		}
 		// Nothing about the grant is revealed until the code matched.
-		stored, err := hex.DecodeString(g.DeviceCodeHash)
-		if err != nil || g.HashAlg != HashAlgSHA256 || len(stored) != sha256.Size {
-			return errCorruptRow
+		matched, err := deviceCodeMatches(g, pt.raw)
+		if err != nil {
+			return err
 		}
-		presented, _ := hex.DecodeString(hashToken(pt.raw))
-		if subtle.ConstantTimeCompare(stored, presented) != 1 {
+		if !matched {
 			outcome = ErrInvalidGrant
 			return nil
 		}
@@ -472,6 +560,12 @@ func (s *Service) PollDevice(ctx context.Context, deviceCode string) (Issued, er
 			return err
 		}
 		if n != 1 {
+			// Another poll came first. If it exchanged the grant, this one
+			// is a replay, not a fast poller.
+			if cur, err := dtx.GetDevice(ctx, g.ID); err == nil && cur.Status == DeviceStatusConsumed {
+				outcome = ErrInvalidGrant
+				return nil
+			}
 			outcome = ErrSlowDown
 			return dtx.SlowDownDevice(ctx, g.ID, int(DeviceSlowDownStep/time.Second), int(MaxDeviceInterval/time.Second), now)
 		}
@@ -521,6 +615,12 @@ func (s *Service) exchange(ctx context.Context, dtx DeviceStoreTx, g DeviceRecor
 	if !now.Before(*g.TokenExpiresAt) {
 		return Record{}, "", ErrExpiredToken
 	}
+	// The approval checked the agent lifetime; one tightened since then
+	// applies at the exchange.
+	exp := *g.TokenExpiresAt
+	if limit := now.Add(s.maxLifetime(KindAgent)); exp.After(limit) {
+		exp = limit
+	}
 	stx, ok := dtx.(StoreTx)
 	if !ok {
 		return Record{}, "", invalidConfig(cfgDeviceStore)
@@ -528,7 +628,7 @@ func (s *Service) exchange(ctx context.Context, dtx DeviceStoreTx, g DeviceRecor
 	rec := Record{
 		Kind: KindAgent, Prefix: prefix, HashAlg: HashAlgSHA256, Name: g.TokenName,
 		SubjectType: g.SubjectType, SubjectID: g.SubjectID, OrgID: g.OrgID, CreatedBy: g.DecidedBy,
-		ClientID: g.ClientID, Scopes: scopes.String(), CreatedAt: now, ExpiresAt: *g.TokenExpiresAt,
+		ClientID: g.ClientID, Scopes: scopes.String(), CreatedAt: now, ExpiresAt: exp,
 	}
 	var raw string
 	for attempt := 0; ; attempt++ {
@@ -571,6 +671,27 @@ func (s *Service) PurgeDeviceGrants(ctx context.Context, before time.Time) (int6
 	}
 	return n, nil
 }
+
+// deviceCodeMatches compares a presented device code with the stored hash
+// in constant time. A malformed stored hash is an error (a corrupt row).
+func deviceCodeMatches(g DeviceRecord, raw string) (bool, error) {
+	stored, err := hex.DecodeString(g.DeviceCodeHash)
+	if err != nil || g.HashAlg != HashAlgSHA256 || len(stored) != sha256.Size {
+		return false, errCorruptRow
+	}
+	presented, _ := hex.DecodeString(hashToken(raw))
+	return subtle.ConstantTimeCompare(stored, presented) == 1, nil
+}
+
+// bareDeviceID turns a dvc_… id into the stored id.
+func bareDeviceID(grantID string) (string, bool) {
+	id, ok := strings.CutPrefix(grantID, DeviceIDPrefix)
+	return id, ok && len(id) == IDLength && isBase62(id)
+}
+
+// sameID compares two grant ids. They are not secret, but the comparison
+// is constant time anyway, so no reader has to decide whether it matters.
+func sameID(a, b string) bool { return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1 }
 
 func deviceRequestOf(r DeviceRecord) DeviceRequest {
 	return DeviceRequest{

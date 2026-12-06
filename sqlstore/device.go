@@ -38,6 +38,13 @@ WHERE user_code_hash = $1 AND status = 'pending' AND expires_at > $2`
 	sqlCountPendingDevices = `SELECT COUNT(*) FROM symbolon_device_grants
 WHERE status = 'pending' AND expires_at > $1`
 
+	sqlCountPendingDevicesFrom = `SELECT COUNT(*) FROM symbolon_device_grants
+WHERE status = 'pending' AND expires_at > $1 AND request_ip = $2`
+
+	// Bounded, so the opportunistic purge in StartDevice costs little.
+	sqlPurgeExpiredDevices = `DELETE FROM symbolon_device_grants WHERE id IN (
+    SELECT id FROM symbolon_device_grants WHERE expires_at < $1 ORDER BY expires_at LIMIT $2)`
+
 	// sqlDecideDevice is the arbiter between a concurrent approve and deny:
 	// only one sees the row pending.
 	sqlDecideDevice = `UPDATE symbolon_device_grants
@@ -52,7 +59,8 @@ WHERE id = $10 AND status = 'pending' AND expires_at > $9`
 WHERE id = $2 AND interval_s = $3 AND (last_poll_at IS NULL OR last_poll_at <= $4)`
 
 	sqlSlowDownDevice = `UPDATE symbolon_device_grants
-SET interval_s = CASE WHEN interval_s + $1 > $2 THEN $2 ELSE interval_s + $1 END, last_poll_at = $3
+SET interval_s = CASE WHEN interval_s + $1 > $2 THEN $2 ELSE interval_s + $1 END,
+    last_poll_at = CASE WHEN last_poll_at IS NULL OR last_poll_at < $3 THEN $3 ELSE last_poll_at END
 WHERE id = $4`
 
 	// sqlConsumeDevice is the arbiter between concurrent exchanges of one
@@ -93,6 +101,11 @@ func (s *Store) DeviceByUserCode(ctx context.Context, userCodeHash string, now t
 	return scanDevice(s.reader.QueryRowContext(ctx, sqlDeviceByUserCode, userCodeHash, dbTime(now)))
 }
 
+// GetDevice implements symbolon.DeviceStore.
+func (s *Store) GetDevice(ctx context.Context, id string) (symbolon.DeviceRecord, error) {
+	return scanDevice(s.reader.QueryRowContext(ctx, sqlGetDevice, id))
+}
+
 // PurgeDevices implements symbolon.DeviceStore.
 func (s *Store) PurgeDevices(ctx context.Context, before time.Time) (int64, error) {
 	res, err := s.writer.ExecContext(ctx, sqlPurgeDevices, dbTime(before))
@@ -126,6 +139,20 @@ func (t storeTx) CountPendingDevices(ctx context.Context, now time.Time) (int64,
 	var n int64
 	err := t.ex.QueryRowContext(ctx, sqlCountPendingDevices, dbTime(now)).Scan(&n)
 	return n, err
+}
+
+func (t storeTx) CountPendingDevicesFrom(ctx context.Context, requestIP string, now time.Time) (int64, error) {
+	var n int64
+	err := t.ex.QueryRowContext(ctx, sqlCountPendingDevicesFrom, dbTime(now), requestIP).Scan(&n)
+	return n, err
+}
+
+func (t storeTx) PurgeExpiredDevices(ctx context.Context, before time.Time, limit int) (int64, error) {
+	res, err := t.ex.ExecContext(ctx, sqlPurgeExpiredDevices, dbTime(before), limit)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 func (t storeTx) GetDevice(ctx context.Context, id string) (symbolon.DeviceRecord, error) {

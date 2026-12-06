@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -25,9 +26,9 @@ func deviceStart(ctx context.Context, s *symbolon.Service, scopes ...symbolon.Sc
 	return s.StartDevice(ctx, symbolon.StartDeviceRequest{ClientID: "askur-cli", Scopes: scopes})
 }
 
-func approveReq(k storetest.Kit, code string) symbolon.ApproveDeviceRequest {
+func approveReq(k storetest.Kit, a symbolon.DeviceAuthorization) symbolon.ApproveDeviceRequest {
 	return symbolon.ApproveDeviceRequest{
-		UserCode: code, OrgID: storetest.OrgA, SubjectType: storetest.UserType, SubjectID: storetest.UserA,
+		UserCode: a.UserCode, GrantID: a.GrantID, OrgID: storetest.OrgA, SubjectType: storetest.UserType, SubjectID: storetest.UserA,
 		Actor: storetest.UserA, Name: "box", Scopes: []symbolon.Scope{storetest.ScopeRead},
 		ExpiresAt: k.Clock.Now().Add(24 * time.Hour),
 	}
@@ -35,13 +36,18 @@ func approveReq(k storetest.Kit, code string) symbolon.ApproveDeviceRequest {
 
 func TestNew_RefusesUnusableDeviceAndLifetimeConfig(t *testing.T) {
 	cases := map[string]func(*symbolon.Config){
-		"unknown kind lifetime":   func(c *symbolon.Config) { c.KindLifetimes = map[symbolon.Kind]time.Duration{"nope": time.Hour} },
-		"zero kind lifetime":      func(c *symbolon.Config) { c.KindLifetimes = map[symbolon.Kind]time.Duration{symbolon.KindAgent: 0} },
-		"fractional interval":     func(c *symbolon.Config) { c.Device.Interval = 1500 * time.Millisecond },
-		"interval above the cap":  func(c *symbolon.Config) { c.Device.Interval = 2 * time.Minute },
-		"code lifetime too short": func(c *symbolon.Config) { c.Device.CodeLifetime = 30 * time.Second },
-		"code lifetime too long":  func(c *symbolon.Config) { c.Device.CodeLifetime = 2 * time.Hour },
-		"negative pending cap":    func(c *symbolon.Config) { c.Device.MaxPending = -1 },
+		"unknown kind lifetime":    func(c *symbolon.Config) { c.KindLifetimes = map[symbolon.Kind]time.Duration{"nope": time.Hour} },
+		"zero kind lifetime":       func(c *symbolon.Config) { c.KindLifetimes = map[symbolon.Kind]time.Duration{symbolon.KindAgent: 0} },
+		"fractional interval":      func(c *symbolon.Config) { c.Device.Interval = 1500 * time.Millisecond },
+		"interval above the cap":   func(c *symbolon.Config) { c.Device.Interval = 2 * time.Minute },
+		"code lifetime too short":  func(c *symbolon.Config) { c.Device.CodeLifetime = 30 * time.Second },
+		"code lifetime too long":   func(c *symbolon.Config) { c.Device.CodeLifetime = 2 * time.Hour },
+		"negative pending cap":     func(c *symbolon.Config) { c.Device.MaxPending = -1 },
+		"negative per-IP cap":      func(c *symbolon.Config) { c.Device.MaxPendingPerIP = -1 },
+		"device scope not granted": func(c *symbolon.Config) { c.Device.Scopes = []symbolon.Scope{"items:write"} },
+		"device kind lifetime": func(c *symbolon.Config) {
+			c.KindLifetimes = map[symbolon.Kind]time.Duration{symbolon.KindDevice: time.Hour}
+		},
 	}
 	for name, mod := range cases {
 		h := harness(t)
@@ -114,7 +120,9 @@ func TestStartDevice_PendingCap(t *testing.T) {
 	require.ErrorIs(t, err, symbolon.ErrTooManyPending)
 
 	// A decided grant no longer counts, and neither does an expired one.
-	_, err = k.Service.DenyDevice(ctx, symbolon.DenyDeviceRequest{UserCode: first.UserCode, OrgID: storetest.OrgA})
+	_, err = k.Service.DenyDevice(ctx, symbolon.DenyDeviceRequest{
+		UserCode: first.UserCode, GrantID: first.GrantID, OrgID: storetest.OrgA, SubjectID: storetest.UserA,
+	})
 	require.NoError(t, err)
 	_, err = deviceStart(ctx, k.Service)
 	require.NoError(t, err)
@@ -191,18 +199,28 @@ func TestApproveDevice_RefusesBadRequests(t *testing.T) {
 		},
 	}
 	for name, mod := range cases {
-		req := approveReq(k, auth.UserCode)
+		req := approveReq(k, auth)
 		mod(&req)
 		_, err := k.Service.ApproveDevice(ctx, req)
 		require.ErrorIs(t, err, symbolon.ErrInvalidRequest, name)
 	}
 	for _, code := range []string{"", "BCDF-GHJA", "BCDF-GHJK"} {
-		_, err := k.Service.ApproveDevice(ctx, approveReq(k, code))
+		_, err := k.Service.ApproveDevice(ctx, approveReq(k, symbolon.DeviceAuthorization{UserCode: code, GrantID: auth.GrantID}))
 		require.ErrorIs(t, err, symbolon.ErrNotFound, "%q", code)
+	}
+	other, err := deviceStart(ctx, k.Service, storetest.ScopeRead)
+	require.NoError(t, err)
+	for name, gid := range map[string]string{"another grant": other.GrantID, "no grant": "", "malformed": "dvc_x"} {
+		_, err := k.Service.ApproveDevice(ctx, approveReq(k, symbolon.DeviceAuthorization{UserCode: auth.UserCode, GrantID: gid}))
+		require.ErrorIs(t, err, symbolon.ErrNotFound, "the approval is bound to the grant shown: %s", name)
+		_, err = k.Service.DenyDevice(ctx, symbolon.DenyDeviceRequest{
+			UserCode: auth.UserCode, GrantID: gid, OrgID: storetest.OrgA, SubjectID: storetest.UserA,
+		})
+		require.ErrorIs(t, err, symbolon.ErrNotFound, name)
 	}
 	_, err = k.Service.LookupUserCode(ctx, auth.UserCode)
 	require.NoError(t, err, "no refused approval decided the grant")
-	req := approveReq(k, auth.UserCode)
+	req := approveReq(k, auth)
 	req.ExpiresAt = k.Clock.Now().Add(47 * time.Hour)
 	_, err = k.Service.ApproveDevice(ctx, req)
 	require.NoError(t, err, "the agent kind's own lifetime applies, not MaxLifetime")
@@ -216,13 +234,13 @@ func TestDevice_ExpiryEndsEveryPath(t *testing.T) {
 	require.NoError(t, err)
 	approvedLate, err := deviceStart(ctx, k.Service)
 	require.NoError(t, err)
-	_, err = k.Service.ApproveDevice(ctx, approveReq(k, approvedLate.UserCode))
+	_, err = k.Service.ApproveDevice(ctx, approveReq(k, approvedLate))
 	require.NoError(t, err)
 
 	k.Clock.Advance(symbolon.DefaultDeviceCodeLifetime)
 	_, err = k.Service.LookupUserCode(ctx, late.UserCode)
 	require.ErrorIs(t, err, symbolon.ErrNotFound)
-	_, err = k.Service.ApproveDevice(ctx, approveReq(k, late.UserCode))
+	_, err = k.Service.ApproveDevice(ctx, approveReq(k, late))
 	require.ErrorIs(t, err, symbolon.ErrNotFound, "an expired grant cannot be approved")
 	_, err = k.Service.PollDevice(ctx, late.DeviceCode.Reveal())
 	require.ErrorIs(t, err, symbolon.ErrExpiredToken)
@@ -232,7 +250,7 @@ func TestDevice_ExpiryEndsEveryPath(t *testing.T) {
 	// The approved token's own expiry can pass before the device polls.
 	short, err := deviceStart(ctx, k.Service)
 	require.NoError(t, err)
-	req := approveReq(k, short.UserCode)
+	req := approveReq(k, short)
 	req.ExpiresAt = k.Clock.Now().Add(time.Minute)
 	_, err = k.Service.ApproveDevice(ctx, req)
 	require.NoError(t, err)
@@ -246,16 +264,24 @@ func TestDevice_DenialIsFinal(t *testing.T) {
 	ctx := context.Background()
 	auth, err := deviceStart(ctx, k.Service)
 	require.NoError(t, err)
-	_, err = k.Service.DenyDevice(ctx, symbolon.DenyDeviceRequest{UserCode: "bad", OrgID: storetest.OrgA})
+	_, err = k.Service.DenyDevice(ctx, symbolon.DenyDeviceRequest{
+		UserCode: "bad", GrantID: auth.GrantID, OrgID: storetest.OrgA, SubjectID: storetest.UserA,
+	})
 	require.ErrorIs(t, err, symbolon.ErrNotFound)
-	_, err = k.Service.DenyDevice(ctx, symbolon.DenyDeviceRequest{UserCode: auth.UserCode, OrgID: "x"})
+	_, err = k.Service.DenyDevice(ctx, symbolon.DenyDeviceRequest{
+		UserCode: auth.UserCode, GrantID: auth.GrantID, OrgID: "x", SubjectID: storetest.UserA,
+	})
 	require.ErrorIs(t, err, symbolon.ErrInvalidRequest)
+	_, err = k.Service.DenyDevice(ctx, symbolon.DenyDeviceRequest{
+		UserCode: auth.UserCode, GrantID: auth.GrantID, OrgID: storetest.OrgA,
+	})
+	require.ErrorIs(t, err, symbolon.ErrInvalidRequest, "a denial names who denied")
 	got, err := k.Service.DenyDevice(ctx, symbolon.DenyDeviceRequest{
-		UserCode: auth.UserCode, OrgID: storetest.OrgA, SubjectID: storetest.UserA, Actor: storetest.UserA,
+		UserCode: auth.UserCode, GrantID: auth.GrantID, OrgID: storetest.OrgA, SubjectID: storetest.UserA, Actor: storetest.UserA,
 	})
 	require.NoError(t, err)
 	assert.Equal(t, auth.GrantID, got.GrantID)
-	_, err = k.Service.ApproveDevice(ctx, approveReq(k, auth.UserCode))
+	_, err = k.Service.ApproveDevice(ctx, approveReq(k, auth))
 	require.ErrorIs(t, err, symbolon.ErrNotFound, "a denied grant cannot be approved")
 	for range 3 {
 		_, err = k.Service.PollDevice(ctx, auth.DeviceCode.Reveal())
@@ -291,7 +317,7 @@ func TestPollDevice_ClosedStoreFailsClosed(t *testing.T) {
 	ctx := context.Background()
 	auth, err := deviceStart(ctx, k.Service)
 	require.NoError(t, err)
-	_, err = k.Service.ApproveDevice(ctx, approveReq(k, auth.UserCode))
+	_, err = k.Service.ApproveDevice(ctx, approveReq(k, auth))
 	require.NoError(t, err)
 	require.NoError(t, h.Writer.Close())
 	_, err = k.Service.PollDevice(ctx, auth.DeviceCode.Reveal())
@@ -325,4 +351,97 @@ func TestKindLifetimes_BoundIssueAndRotate(t *testing.T) {
 	require.NoError(t, err)
 	_, err = k.Service.Rotate(ctx, symbolon.RotateRequest{OrgID: storetest.OrgA, TokenID: pat.Token.ID, ExpiresAt: k.Clock.Now()})
 	require.ErrorIs(t, err, symbolon.ErrInvalidRequest, "a past expiry is refused before any lookup")
+}
+
+func TestStartDevice_PerAddressCapAndDeviceScopes(t *testing.T) {
+	k, _ := kit(t, func(c *symbolon.Config) {
+		c.Device.MaxPendingPerIP = 2
+		c.Device.Scopes = []symbolon.Scope{storetest.ScopeRead}
+	})
+	ctx := context.Background()
+	from := func(ip string) error {
+		_, err := k.Service.StartDevice(ctx, symbolon.StartDeviceRequest{
+			ClientID: "c", Scopes: []symbolon.Scope{storetest.ScopeRead}, RequestIP: ip,
+		})
+		return err
+	}
+	require.NoError(t, from("198.51.100.1"))
+	require.NoError(t, from("::ffff:198.51.100.1"))
+	require.ErrorIs(t, from("198.51.100.1"), symbolon.ErrTooManyPending, "one address, normalised, fills its own cap")
+	require.NoError(t, from("198.51.100.2"), "another address is not affected")
+	for range 3 {
+		require.NoError(t, from(""), "grants without an address count only globally")
+	}
+	_, err := k.Service.StartDevice(ctx, symbolon.StartDeviceRequest{
+		ClientID: "c", Scopes: []symbolon.Scope{storetest.ScopeWrite},
+	})
+	require.ErrorIs(t, err, symbolon.ErrInvalidRequest, "a scope devices may not request")
+}
+
+func TestStartDevice_PurgesLongExpiredGrants(t *testing.T) {
+	k, h := kit(t, nil)
+	ctx := context.Background()
+	old, err := deviceStart(ctx, k.Service)
+	require.NoError(t, err)
+	k.Clock.Advance(symbolon.DefaultDeviceCodeLifetime + 30*time.Minute)
+	_, err = k.Service.PollDevice(ctx, old.DeviceCode.Reveal())
+	require.ErrorIs(t, err, symbolon.ErrExpiredToken, "kept for a while after expiry")
+	_, err = deviceStart(ctx, k.Service)
+	require.NoError(t, err)
+	k.Clock.Advance(time.Hour)
+	_, err = deviceStart(ctx, k.Service)
+	require.NoError(t, err)
+	var n int
+	require.NoError(t, h.Writer.QueryRow(`SELECT COUNT(*) FROM symbolon_device_grants`).Scan(&n))
+	assert.Equal(t, 2, n, "the grant expired over an hour ago went with the next start")
+}
+
+func TestPollDevice_WrongCodesNeverTakeTheWriteLock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "s.db")
+	writer := openDB(t, path, 5000)
+	require.NoError(t, sqlstore.Migrate(context.Background(), writer, sqlstore.DialectSQLite))
+	reader := openDB(t, path, 5000)
+	k := storetest.NewKit(t, storetest.Harness{Dialect: sqlstore.DialectSQLite, Writer: writer, Reader: reader}, nil)
+	ctx := context.Background()
+	auth, err := deviceStart(ctx, k.Service)
+	require.NoError(t, err)
+	raw := auth.DeviceCode.Reveal()
+	id := raw[len(storetest.PrefixDevice)+1 : len(storetest.PrefixDevice)+1+symbolon.IDLength]
+	require.NoError(t, writer.Close())
+	for name, code := range map[string]string{
+		"unknown id":   symbolon.ForgeToken(storetest.PrefixDevice, "zzzzzzzzzzzz", strings.Repeat("A", symbolon.SecretLength)),
+		"wrong secret": symbolon.ForgeToken(storetest.PrefixDevice, id, strings.Repeat("A", symbolon.SecretLength)),
+	} {
+		_, err := k.Service.PollDevice(ctx, code)
+		require.ErrorIs(t, err, symbolon.ErrInvalidGrant, "%s: refused on the read path, the closed writer untouched", name)
+	}
+	_, err = k.Service.PollDevice(ctx, raw)
+	require.ErrorIs(t, err, symbolon.ErrUnavailable, "the real code does reach the writer")
+}
+
+func TestPollDevice_TightenedLifetimeAppliesAtTheExchange(t *testing.T) {
+	h := harness(t)
+	clock := storetest.NewClock()
+	mk := func(agentLife time.Duration) *symbolon.Service {
+		k := storetest.NewKit(t, h, func(c *symbolon.Config) {
+			c.Clock = clock.Now
+			c.KindLifetimes = map[symbolon.Kind]time.Duration{symbolon.KindAgent: agentLife}
+		})
+		return k.Service
+	}
+	loose := mk(30 * 24 * time.Hour)
+	ctx := context.Background()
+	auth, err := deviceStart(ctx, loose)
+	require.NoError(t, err)
+	_, err = loose.ApproveDevice(ctx, symbolon.ApproveDeviceRequest{
+		UserCode: auth.UserCode, GrantID: auth.GrantID, OrgID: storetest.OrgA, SubjectType: storetest.UserType,
+		SubjectID: storetest.UserA, Name: "box", Scopes: []symbolon.Scope{storetest.ScopeRead},
+		ExpiresAt: clock.Now().Add(20 * 24 * time.Hour),
+	})
+	require.NoError(t, err)
+	tight := mk(24 * time.Hour)
+	iss, err := tight.PollDevice(ctx, auth.DeviceCode.Reveal())
+	require.NoError(t, err)
+	assert.True(t, iss.Token.ExpiresAt.Equal(clock.Now().Truncate(time.Microsecond).Add(24*time.Hour)),
+		"the expiry is clamped to the lifetime configured at the exchange")
 }
