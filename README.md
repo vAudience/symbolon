@@ -42,7 +42,9 @@ mux.Handle("GET /items", mw.Authenticate(mw.RequireScopes("items:read")(handler)
 ```
 
 The service also offers `Verify`, `Revoke`, `RevokeAll` (offboarding), `Rotate` (atomic; of several
-concurrent rotations exactly one wins) and `List` (keyset paging).
+concurrent rotations exactly one wins) and `List` (keyset paging). Rotate sets a fresh expiry,
+capped by `MaxLifetime`. Whether token holders may rotate their own tokens is the host's decision,
+because repeated rotation renews a token indefinitely.
 
 **Rate-limit by client address before `Authenticate`.** Every well-formed token costs one store
 read, whether it exists or not.
@@ -62,7 +64,7 @@ read, whether it exists or not.
 | `OnEvent`               | called inside the write transaction of Issue, Revoke, RevokeAll and Rotate with its `Executor`. Write your audit row here; an error rolls the change back. |
 | `Observer`              | receives every Verify outcome. symbolon never logs.                                                      |
 | `Clock`                 | the time source; default `time.Now`.                                                                     |
-| `Rand`                  | the entropy source; default `crypto/rand`.                                                               |
+| `Rand`                  | the entropy source; default `crypto/rand`. For tests only; never set it in production.                  |
 
 ## Documentation
 

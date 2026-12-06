@@ -9,9 +9,9 @@
 //	  or access_token in the query
 //	token refused                          401 invalid_token
 //	scope missing                          403 insufficient_scope
-//	store unavailable or too slow for the  503 with Retry-After
-//	  request's deadline
-//	request canceled by the client         nothing is written
+//	store unavailable, too slow for the    503 with Retry-After
+//	  request's deadline, or the request
+//	  canceled
 //
 // Rate-limit by client IP before Authenticate: every well-formed token
 // costs one store read, whether it exists or not.
@@ -156,6 +156,8 @@ func validMetadataURL(s string) bool {
 	return err == nil && u.Scheme == schemeHTTPS && u.Host != "" && u.Fragment == "" && u.User == nil
 }
 
+var errRequireScopes = errors.New("middleware: RequireScopes needs at least one valid scope")
+
 type principalKey struct{}
 
 // PrincipalFrom returns the principal Authenticate stored in the context.
@@ -174,8 +176,9 @@ const (
 )
 
 // bearerToken parses the Authorization header values strictly: exactly one
-// header, at most MaxHeaderBytes, the scheme folded in ASCII only, exactly
-// one space, then a token68 with nothing after it.
+// header; the scheme (up to the first space or tab) folded in ASCII only;
+// for Bearer, at most MaxHeaderBytes, exactly one space, then a token68 with
+// nothing after it.
 func bearerToken(values []string) (string, headerResult) {
 	switch {
 	case len(values) == 0:
@@ -184,19 +187,19 @@ func bearerToken(values []string) (string, headerResult) {
 		return "", headerMalformed
 	}
 	v := values[0]
-	if len(v) > MaxHeaderBytes {
-		return "", headerMalformed
+	end := strings.IndexAny(v, " \t")
+	if end < 0 {
+		end = len(v)
 	}
-	scheme, token, hasSpace := strings.Cut(v, " ")
-	if !asciiEqualFold(scheme, schemeBearer) {
-		// Another scheme (Basic, …) is not ours to judge; an empty header
-		// carries no credentials at all.
+	if !asciiEqualFold(v[:end], schemeBearer) {
+		// Another scheme (Basic, Negotiate, …) is not ours to judge, at any
+		// length; an empty header carries no credentials at all.
 		return "", headerAbsent
 	}
-	if !hasSpace || !isToken68(token) {
+	if len(v) > MaxHeaderBytes || end == len(v) || v[end] != ' ' || !isToken68(v[end+1:]) {
 		return "", headerMalformed
 	}
-	return token, headerToken
+	return v[end+1:], headerToken
 }
 
 // asciiEqualFold compares case-insensitively in ASCII only.
@@ -270,12 +273,13 @@ func (m *Middleware) Authenticate(next http.Handler) http.Handler {
 		switch {
 		case err == nil:
 			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalKey{}, p)))
-		case errors.Is(r.Context().Err(), context.Canceled):
-			// The client is gone; there is no one to answer. A deadline
-			// is different: the client still waits, and gets a 503.
 		case errors.Is(err, symbolon.ErrInvalid):
 			m.refuse(w, r, Failure{Status: http.StatusUnauthorized, Code: CodeInvalidToken})
 		default:
+			// An outage, a deadline, or a canceled request. A canceled
+			// request still gets a status: returning without one would make
+			// net/http send an empty 200, and the cancellation may have come
+			// from a proxy or the host rather than a client that left.
 			m.refuse(w, r, Failure{Status: http.StatusServiceUnavailable})
 		}
 	})
@@ -283,9 +287,16 @@ func (m *Middleware) Authenticate(next http.Handler) http.Handler {
 
 // RequireScopes refuses a request whose principal lacks any of the scopes.
 // It must run after Authenticate; without a principal it answers 500,
-// because that is a wiring error, not a client error.
+// because that is a wiring error, not a client error. It panics when given
+// no scope or a scope that breaks the grammar: both are programming errors,
+// found at start-up, and a malformed scope would end up in a header.
 func (m *Middleware) RequireScopes(scopes ...symbolon.Scope) func(http.Handler) http.Handler {
-	required := symbolon.Scopes(scopes).String()
+	canonical, ok := symbolon.CanonicalScopes(scopes)
+	if !ok || len(canonical) == 0 {
+		panic(errRequireScopes)
+	}
+	scopes = canonical
+	required := canonical.String()
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			p, ok := PrincipalFrom(r.Context())
@@ -329,5 +340,36 @@ func (m *Middleware) refuse(w http.ResponseWriter, r *http.Request, f Failure) {
 	case http.StatusServiceUnavailable:
 		h.Set(headerRetryAfter, strconv.Itoa(RetryAfterSeconds))
 	}
-	m.o.ErrorWriter(w, r, f)
+	sw := &statusWriter{ResponseWriter: w, status: f.Status}
+	m.o.ErrorWriter(sw, r, f)
+	if !sw.wrote {
+		sw.WriteHeader(f.Status)
+	}
 }
+
+// statusWriter makes a refusal carry its status even when an ErrorWriter
+// forgets WriteHeader: a body written first would otherwise go out as
+// 200 OK, which a cache or client could take for success.
+type statusWriter struct {
+	http.ResponseWriter
+	status int
+	wrote  bool
+}
+
+func (s *statusWriter) WriteHeader(code int) {
+	if s.wrote {
+		return
+	}
+	s.wrote = true
+	s.ResponseWriter.WriteHeader(code)
+}
+
+func (s *statusWriter) Write(b []byte) (int, error) {
+	if !s.wrote {
+		s.WriteHeader(s.status)
+	}
+	return s.ResponseWriter.Write(b)
+}
+
+// Unwrap lets http.ResponseController reach the underlying writer.
+func (s *statusWriter) Unwrap() http.ResponseWriter { return s.ResponseWriter }

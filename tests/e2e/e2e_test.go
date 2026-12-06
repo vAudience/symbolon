@@ -131,9 +131,10 @@ func lifecycle(t *testing.T, h storetest.Harness) {
 	status, _ = call(t, http.MethodPost, url, more.Secret.Reveal())
 	assert.Equal(t, http.StatusUnauthorized, status, "6. offboarding kills every token of the subject")
 
-	rec, err := k.Store.Get(ctx, more.Token.ID[len(symbolon.TokenIDPrefix):])
-	require.NoError(t, err)
-	assert.Equal(t, "127.0.0.1", rec.LastUsedIP, "the loopback client address was recorded")
+	assert.Eventually(t, func() bool {
+		rec, err := k.Store.Get(ctx, more.Token.ID[len(symbolon.TokenIDPrefix):])
+		return err == nil && rec.LastUsedIP == "127.0.0.1"
+	}, 5*time.Second, 10*time.Millisecond, "the loopback client address was recorded")
 }
 
 func TestE2E_Postgres(t *testing.T) {

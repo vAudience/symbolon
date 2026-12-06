@@ -19,15 +19,22 @@ func reference(values []string) (string, headerResult) {
 	if len(values) == 0 {
 		return "", headerAbsent
 	}
-	if len(values) > 1 || len(values[0]) > MaxHeaderBytes {
+	if len(values) > 1 {
 		return "", headerMalformed
 	}
 	v := values[0]
-	scheme, _, _ := strings.Cut(v, " ")
+	scheme := strings.FieldsFunc(v, func(r rune) bool { return r == ' ' || r == '\t' })
+	first := ""
+	if len(scheme) > 0 && !strings.HasPrefix(v, " ") && !strings.HasPrefix(v, "\t") {
+		first = scheme[0]
+	}
 	// (?i) in Go's regexp folds Unicode too, so the scheme is compared
 	// byte-wise here before the expression decides the rest.
-	if len(scheme) != len(schemeBearer) || strings.ToLower(asciiOnly(scheme)) != "bearer" {
+	if len(first) != len(schemeBearer) || strings.ToLower(asciiOnly(first)) != "bearer" {
 		return "", headerAbsent
+	}
+	if len(v) > MaxHeaderBytes {
+		return "", headerMalformed
 	}
 	m := referenceBearer.FindStringSubmatch(v)
 	if m == nil {
@@ -47,7 +54,7 @@ func asciiOnly(s string) string {
 
 func FuzzBearerHeader(f *testing.F) {
 	for _, s := range []string{"Bearer abc", "bearer abc==", "Bearer", "Bearer ", "Bearer  a", "Basic x", "",
-		"Bearer a b", "Bearer a=b", "BEARER a", "Bearer\ta", "Bearer \u212a", "Bearer\u212a a", "Bearer =", "Bearer a\n"} {
+		"Bearer a b", "Bearer a=b", "BEARER a", "Bearer\ta", "Basic " + strings.Repeat("x", 600), "Bearer\t", "Bearer \u212a", "Bearer\u212a a", "Bearer =", "Bearer a\n"} {
 		f.Add(s, false)
 	}
 	f.Fuzz(func(t *testing.T, v string, twice bool) {

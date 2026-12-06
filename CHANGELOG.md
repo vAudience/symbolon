@@ -18,8 +18,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - A closed scope set, intersected on every Verify.
   - Required expiry with a configurable maximum.
   - Last-used time, written at most once per interval; the client address only with `RecordIP`.
+    Verify waits at most 250 ms for that write, so a locked database can't stall requests.
   - Revocation is idempotent and keeps the first revocation.
-  - Rotation is atomic: of several concurrent rotations exactly one wins.
+  - Rotation is atomic: of several concurrent rotations exactly one wins. The replacement carries
+    the prefix configured for the kind today.
   - Keyset paging for `List`.
   - Owner validation, with UUID v4 or prefixed NanoID as the default.
   - The `CheckSubject` hook.
@@ -27,15 +29,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `Reveal()` is the only accessor.
 - **Observability**: the `Observer` with closed verification outcomes, and `OnEvent` inside the
   write transaction for atomic host audit rows. The library never logs.
-- **Errors**: sentinel errors ([docs/errors.md](docs/errors.md)); Verify returns a single refusal
-  error, and a deadline counts as an outage, not silence.
+- **Errors**: sentinel errors ([docs/errors.md](docs/errors.md)). Verify returns a single refusal
+  error. A deadline, including one that passes during `CheckSubject`, counts as an outage. The
+  Observer never receives a token id the sender made up.
 - **`middleware`**: `Authenticate`, `RequireScopes` and `PrincipalFrom`, with the fixed RFC 6750/9728
   response table, strict header parsing and validated challenge parameters
   ([docs/middleware.md](docs/middleware.md)).
 - **`sqlstore`**: PostgreSQL and SQLite through `database/sql`, with no driver import
   ([docs/storage.md](docs/storage.md)).
   - Self-migrating and expand-only, under an advisory lock or `BEGIN IMMEDIATE`.
-  - Split reader and writer handles.
+  - Split reader and writer handles; `Migrate` refuses a SQLite writer without a `busy_timeout`.
   - Safe SQLite transactions.
   - `Check` for readiness probes.
 - **Tests**:

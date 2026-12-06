@@ -17,12 +17,23 @@ symbolon returns standard Go errors and never logs. Test them with `errors.Is` a
 | `ErrDuplicateID`       | the store, to the Service           | An insert hit an existing id. Issue and Rotate retry, and callers never see it. |
 | `sqlstore.ErrSchemaNewer`    | `sqlstore.Migrate`            | A newer symbolon already migrated this database. It still serves; it is not migrated. |
 | `sqlstore.ErrReadOnlyHandle` | `sqlstore.Migrate`            | Migrate was given a SQLite `query_only` handle.                    |
+| `sqlstore.ErrNoBusyTimeout`  | `sqlstore.Migrate`            | The SQLite writer handle has no `busy_timeout` ([storage.md](storage.md)). |
 
 - `RequestError.Field` and `ConfigError.Field` name the field that broke a rule (`Name`, `Scopes`,
   `Realm`, …). They never contain the value.
 - Management calls return the context's error when their context ends.
-- An error returned by `Config.OnEvent` comes back unchanged: `errors.Is(err, yourErr)` holds. The
-  change it rejected is rolled back.
+- An error returned by `Config.OnEvent` comes back wrapped: `errors.Is(err, yourErr)` holds, and
+  the change it rejected is rolled back. If the call's context has ended by then, the context's
+  error is returned instead.
+- Rotate refuses with:
+  - `RequestError{Field: "Kind"}` when the token's kind is no longer configured;
+  - `RequestError{Field: "Scopes"}` when none of its scopes is still granted;
+  - `ErrUnavailable` when the stored scopes are corrupt, because that is a store problem and not
+    a caller's mistake.
+  The replacement always carries the prefix configured for the kind today.
+- A failing entropy source (`Config.Rand`) is reported as `ErrUnavailable`.
+- RevokeAll reports `EventRevokedAll` even when it revoked nothing (`Count` 0). An offboarding
+  attempt is worth an audit row either way.
 
 ## Verify outcomes
 
@@ -47,7 +58,10 @@ closer. The exact reason goes to `Config.Observer` as one of these outcomes:
 | `touch_failed`       | (sent after `ok`, which still stands) | the last-used write failed; the request proceeds             |
 
 - `Outcomes()` lists them all, so a host can pre-create a metric series per outcome.
-- `VerifyEvent.TokenID` is set once the token parsed. For `unknown` and `mismatch` the sender chose
-  it, so use it in logs and never as a metric label.
+- `VerifyEvent.TokenID` is empty for `malformed`, `kind_refused` and `unknown`, because those ids
+  are made up by the sender. It is set from `mismatch` on, once the store knows the id. It is one
+  value per token, so use it in logs and audit, never as a metric label.
 - `CheckSubject` may return an error wrapping `ErrUnavailable` (say, a user directory that is down).
-  Verify then reports `unavailable` instead of refusing the token.
+  Verify then reports `unavailable` instead of refusing the token. The same applies to any error
+  returned after the request's context ended: a deadline is reported as `unavailable`, a
+  cancellation as `canceled`.

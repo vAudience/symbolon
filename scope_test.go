@@ -25,11 +25,11 @@ func TestParseScope(t *testing.T) {
 }
 
 func TestScopes_CanonicalAndIntersect(t *testing.T) {
-	c, ok := canonicalScopes([]Scope{"b:x", "a:y", "b:x"})
+	c, ok := CanonicalScopes([]Scope{"b:x", "a:y", "b:x"})
 	require.True(t, ok)
 	assert.Equal(t, Scopes{"a:y", "b:x"}, c)
 	assert.Equal(t, "a:y b:x", c.String())
-	_, ok = canonicalScopes([]Scope{"a:y", "A:Y"})
+	_, ok = CanonicalScopes([]Scope{"a:y", "A:Y"})
 	assert.False(t, ok)
 
 	stored, ok := parseStoredScopes("b:x a:y")

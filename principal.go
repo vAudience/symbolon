@@ -63,11 +63,12 @@ func Outcomes() []Outcome {
 	}
 }
 
-// VerifyEvent reports one verification. TokenID is set once the token
-// parsed; for OutcomeUnknown and OutcomeMismatch it is chosen by whoever
-// sent the token, so it must never become a metric label. A successful
-// verification whose last-used write failed reports OutcomeOK and then a
-// second event with OutcomeTouchFailed.
+// VerifyEvent reports one verification. TokenID is set once the store
+// found the id (from OutcomeMismatch on, and for unavailable or canceled
+// lookups); it is empty for malformed, kind_refused and unknown tokens,
+// whose id the sender made up. Never use it as a metric label: it is one
+// value per token. A successful verification whose last-used write failed
+// reports OutcomeOK and then a second event with OutcomeTouchFailed.
 type VerifyEvent struct {
 	Outcome Outcome
 	Kind    Kind

@@ -42,7 +42,6 @@ const (
 	fieldLimit       = "Limit"
 	fieldCursor      = "Cursor"
 	fieldKinds       = "Kinds"
-	fieldTokenID     = "TokenID"
 )
 
 var (
@@ -88,6 +87,12 @@ func validMetadata(m json.RawMessage) bool {
 	// json.Unmarshal of null into a map succeeds with a nil map, so the
 	// object is required explicitly.
 	if trimmed := bytes.TrimSpace(m); len(trimmed) == 0 || trimmed[0] != '{' {
+		return false
+	}
+	// json.Valid accepts invalid UTF-8 inside strings, and PostgreSQL
+	// refuses it (and NUL) in a TEXT column: the insert would fail and read
+	// as a store outage.
+	if !utf8.Valid(m) || bytes.IndexByte(m, 0) >= 0 || bytes.Contains(m, []byte(`\u0000`)) {
 		return false
 	}
 	var obj map[string]json.RawMessage

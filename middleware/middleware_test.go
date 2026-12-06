@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -98,7 +99,8 @@ func TestAuthenticate_ResponseTable(t *testing.T) {
 		{"bearer without token", bearer("Bearer"), http.StatusBadRequest, challenge + `, error="invalid_request"`},
 		{"bearer and space", bearer("Bearer "), http.StatusBadRequest, challenge + `, error="invalid_request"`},
 		{"two spaces", bearer("Bearer  " + read), http.StatusBadRequest, challenge + `, error="invalid_request"`},
-		{"tab", bearer("Bearer\t" + read), http.StatusUnauthorized, challenge + withMeta},
+		{"tab", bearer("Bearer\t" + read), http.StatusBadRequest, challenge + `, error="invalid_request"`},
+		{"long other scheme", bearer("Negotiate " + strings.Repeat("a", 2*middleware.MaxHeaderBytes)), http.StatusUnauthorized, challenge + withMeta},
 		{"trailing space", bearer("Bearer " + read + " "), http.StatusBadRequest, challenge + `, error="invalid_request"`},
 		{"two tokens", bearer("Bearer " + read + " " + read), http.StatusBadRequest, challenge + `, error="invalid_request"`},
 		{"oversized", bearer("Bearer " + strings.Repeat("a", middleware.MaxHeaderBytes)), http.StatusBadRequest, challenge + `, error="invalid_request"`},
@@ -148,8 +150,8 @@ func TestAuthenticate_OutageAndCancellation(t *testing.T) {
 		r.Header.Set("Authorization", "Bearer "+tok2)
 	})
 	assert.False(t, *e2.reached)
-	assert.Empty(t, w.Header(), "nothing is written for a client that left")
-	assert.Equal(t, symbolon.OutcomeCanceled, e2.kit.Observer.Last())
+	assert.Equal(t, http.StatusServiceUnavailable, w.Code, "a canceled request never falls through to an implicit 200")
+	assert.Equal(t, symbolon.OutcomeCanceled, e2.kit.Observer.Last(), "but it is not counted as an outage")
 }
 
 func TestAuthenticate_RecordsTheClientIP(t *testing.T) {
@@ -158,9 +160,10 @@ func TestAuthenticate_RecordsTheClientIP(t *testing.T) {
 	w := e.do(t, bearer("Bearer "+iss.Secret.Reveal()))
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, iss.Token.ID, w.Body.String())
-	rec, err := e.kit.Store.Get(context.Background(), strings.TrimPrefix(iss.Token.ID, symbolon.TokenIDPrefix))
-	require.NoError(t, err)
-	assert.Equal(t, "192.0.2.10", rec.LastUsedIP)
+	assert.Eventually(t, func() bool {
+		rec, err := e.kit.Store.Get(context.Background(), strings.TrimPrefix(iss.Token.ID, symbolon.TokenIDPrefix))
+		return err == nil && rec.LastUsedIP == "192.0.2.10"
+	}, 5*time.Second, 10*time.Millisecond)
 }
 
 func TestAuthenticate_CustomErrorWriter(t *testing.T) {
@@ -227,4 +230,30 @@ func TestAuthenticate_DeadlineIsAnOutageNotSilence(t *testing.T) {
 	})
 	assert.Equal(t, http.StatusServiceUnavailable, w.Code, "a server-side deadline must never fall through to an empty 200")
 	assert.Equal(t, symbolon.OutcomeUnavailable, e.kit.Observer.Last())
+}
+
+func TestAuthenticate_ErrorWriterWithoutWriteHeaderKeepsTheStatus(t *testing.T) {
+	e := newEnv(t, func(o *middleware.Options) {
+		o.ErrorWriter = func(w http.ResponseWriter, _ *http.Request, _ middleware.Failure) {
+			_, _ = w.Write([]byte("denied"))
+		}
+	})
+	w := e.do(t, bearer("Bearer abc.def"))
+	assert.Equal(t, http.StatusUnauthorized, w.Code, "a body written first still goes out with the refusal status")
+	assert.Equal(t, "denied", w.Body.String())
+
+	silent := newEnv(t, func(o *middleware.Options) {
+		o.ErrorWriter = func(http.ResponseWriter, *http.Request, middleware.Failure) {}
+	})
+	w = silent.do(t, nil)
+	assert.Equal(t, http.StatusUnauthorized, w.Code, "a writer that writes nothing still sends the status")
+}
+
+func TestRequireScopes_PanicsOnMisuse(t *testing.T) {
+	e := newEnv(t, nil)
+	m, err := middleware.New(middleware.Options{Verifier: e.kit.Service, Realm: realm})
+	require.NoError(t, err)
+	assert.Panics(t, func() { m.RequireScopes() }, "no scope would be a gate that lets everyone through")
+	assert.Panics(t, func() { m.RequireScopes(`items:read" x="y`) }, "a malformed scope would end up in a header")
+	assert.NotPanics(t, func() { m.RequireScopes("b:x", "a:y", "b:x") })
 }

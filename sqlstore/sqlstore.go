@@ -259,6 +259,11 @@ func withImmediate(ctx context.Context, db *sql.DB, fn func(conn *sql.Conn) erro
 	}
 	defer func() { _ = conn.Close() }()
 	if _, err := conn.ExecContext(ctx, sqlBeginImmediate); err != nil {
+		// A driver may report an error (a canceled context) after the
+		// transaction already started. Whether it did cannot be told
+		// portably, so the connection is discarded rather than risk
+		// returning one with a transaction open.
+		discard(conn)
 		return err
 	}
 	committed := false
@@ -267,7 +272,7 @@ func withImmediate(ctx context.Context, db *sql.DB, fn func(conn *sql.Conn) erro
 			return
 		}
 		if _, rbErr := conn.ExecContext(context.WithoutCancel(ctx), sqlRollback); rbErr != nil {
-			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+			discard(conn)
 		}
 	}()
 	if err := fn(conn); err != nil {
@@ -278,6 +283,11 @@ func withImmediate(ctx context.Context, db *sql.DB, fn func(conn *sql.Conn) erro
 	}
 	committed = true
 	return nil
+}
+
+// discard makes database/sql close the connection instead of pooling it.
+func discard(conn *sql.Conn) {
+	_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 }
 
 type storeTx struct {

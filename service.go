@@ -5,6 +5,7 @@ package symbolon
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
@@ -26,10 +27,32 @@ const (
 	TokenIDPrefix = "tok_"
 	// issueAttempts bounds retries on an id collision (71 bits: never in
 	// practice, but an insert is never an overwrite).
-	issueAttempts  = 3
-	cursorSep      = "|"
-	timePrecision  = time.Microsecond
+	issueAttempts = 3
+	cursorSep     = "|"
+	timePrecision = time.Microsecond
+	// cursorTimeForm matches sqlstore's stored time form; a cursor is opaque
+	// to callers, so the two only need to agree on precision.
 	cursorTimeForm = "2006-01-02T15:04:05.000000Z"
+	// maxCursorLen bounds a cursor before it is decoded: base64 of a time,
+	// the separator and an id is 52 bytes.
+	maxCursorLen = 64
+	// touchTimeout is how long Verify waits for the last-used write before
+	// returning without it.
+	touchTimeout = 250 * time.Millisecond
+	// touchWriteTimeout bounds the write itself, which may outlive the
+	// request; drivers that ignore cancellation are bounded by their own
+	// busy timeout instead.
+	touchWriteTimeout = 5 * time.Second
+)
+
+// Config field names in ConfigError.
+const (
+	cfgStore            = "Store"
+	cfgKinds            = "Kinds"
+	cfgKindsPrefix      = "Kinds.Prefix"
+	cfgScopes           = "Scopes"
+	cfgMaxLifetime      = "MaxLifetime"
+	cfgLastUsedInterval = "LastUsedInterval"
 )
 
 // Config configures a Service.
@@ -66,7 +89,8 @@ type Config struct {
 	// Clock returns the current time. Nil means time.Now.
 	Clock func() time.Time
 	// Rand is the randomness source for ids and secrets. Nil means
-	// crypto/rand.Reader. Only tests replace it.
+	// crypto/rand.Reader. Never set it in production: it exists so tests
+	// can force id collisions and entropy failures.
 	Rand io.Reader
 }
 
@@ -81,27 +105,27 @@ type Service struct {
 // New validates cfg and returns a Service.
 func New(cfg Config) (*Service, error) {
 	if cfg.Store == nil {
-		return nil, invalidConfig("Store")
+		return nil, invalidConfig(cfgStore)
 	}
 	fs, err := newFormatSet(cfg.Kinds)
 	if err != nil {
 		return nil, err
 	}
 	if len(cfg.Scopes) == 0 {
-		return nil, invalidConfig("Scopes")
+		return nil, invalidConfig(cfgScopes)
 	}
 	allowed := make(map[Scope]bool, len(cfg.Scopes))
 	for _, s := range cfg.Scopes {
 		if _, ok := ParseScope(string(s)); !ok {
-			return nil, invalidConfig("Scopes")
+			return nil, invalidConfig(cfgScopes)
 		}
 		allowed[s] = true
 	}
 	if cfg.MaxLifetime <= 0 {
-		return nil, invalidConfig("MaxLifetime")
+		return nil, invalidConfig(cfgMaxLifetime)
 	}
 	if cfg.LastUsedInterval < 0 {
-		return nil, invalidConfig("LastUsedInterval")
+		return nil, invalidConfig(cfgLastUsedInterval)
 	}
 	if cfg.LastUsedInterval == 0 {
 		cfg.LastUsedInterval = DefaultLastUsedInterval
@@ -147,14 +171,17 @@ func (s *Service) Verify(ctx context.Context, raw string, req VerifyRequest) (Pr
 		return Principal{}, ErrInvalid
 	}
 	tokenID := TokenIDPrefix + pt.id
+	// Until a row confirms the id, it is whatever the sender typed: an
+	// Observer that labels by it would grow without bound, so the id is
+	// only reported once the store knows it.
 	if !acceptsKind(req.AcceptKinds, pt.kind) {
-		s.observe(ctx, OutcomeKindRefused, pt.kind, tokenID)
+		s.observe(ctx, OutcomeKindRefused, pt.kind, "")
 		return Principal{}, ErrInvalid
 	}
 	rec, err := s.cfg.Store.Get(ctx, pt.id)
 	switch {
 	case errors.Is(err, ErrNotFound):
-		s.observe(ctx, OutcomeUnknown, pt.kind, tokenID)
+		s.observe(ctx, OutcomeUnknown, pt.kind, "")
 		return Principal{}, ErrInvalid
 	case err != nil:
 		return Principal{}, s.storeFailure(ctx, pt.kind, tokenID)
@@ -162,7 +189,7 @@ func (s *Service) Verify(ctx context.Context, raw string, req VerifyRequest) (Pr
 	// Nothing about the row's state is revealed until the secret matched:
 	// a wrong secret on a revoked or expired token is a mismatch.
 	stored, err := hex.DecodeString(rec.Hash)
-	if err != nil || rec.HashAlg != HashAlgSHA256 || len(stored) != sha256Size {
+	if err != nil || rec.HashAlg != HashAlgSHA256 || len(stored) != sha256.Size {
 		s.observe(ctx, OutcomeCorrupt, pt.kind, tokenID)
 		return Principal{}, ErrInvalid
 	}
@@ -192,7 +219,10 @@ func (s *Service) Verify(ctx context.Context, raw string, req VerifyRequest) (Pr
 	}
 	if s.cfg.CheckSubject != nil {
 		if err := s.cfg.CheckSubject(ctx, p); err != nil {
-			if errors.Is(err, ErrUnavailable) {
+			// A check that failed because the request's context ended, or
+			// because the host's directory is down, is no verdict on the
+			// subject: it must not read as a refused token.
+			if errors.Is(err, ErrUnavailable) || ctx.Err() != nil {
 				return Principal{}, s.storeFailure(ctx, pt.kind, tokenID)
 			}
 			s.observe(ctx, OutcomeSubjectRefused, pt.kind, tokenID)
@@ -203,8 +233,6 @@ func (s *Service) Verify(ctx context.Context, raw string, req VerifyRequest) (Pr
 	s.touch(ctx, rec, now, req.ClientIP, tokenID)
 	return p, nil
 }
-
-const sha256Size = 32
 
 // storeFailure separates a caller that went away from a store outage: only
 // the latter should page anyone. A deadline is an outage: the caller is
@@ -225,7 +253,12 @@ func (s *Service) storeFailure(ctx context.Context, k Kind, tokenID string) erro
 }
 
 // touch writes last-used when the stored value is stale. It never decides
-// the request: a busy writer must not turn into refused tokens.
+// the request, and it never holds it for long: the write runs on its own
+// goroutine under a context the request's cancellation cannot end, and
+// Verify waits for it at most touchTimeout. A driver busy-waiting on a
+// locked SQLite file does not honour cancellation, so a timeout on the call
+// alone would not bound the request. A write that fails after Verify
+// returned still reports OutcomeTouchFailed when it gives up.
 func (s *Service) touch(ctx context.Context, rec Record, now time.Time, clientIP, tokenID string) {
 	staleBefore := now.Add(-s.cfg.LastUsedInterval)
 	if rec.LastUsedAt != nil && rec.LastUsedAt.After(staleBefore) {
@@ -235,8 +268,21 @@ func (s *Service) touch(ctx context.Context, rec Record, now time.Time, clientIP
 	if s.cfg.RecordIP {
 		ip = normaliseIP(clientIP)
 	}
-	if err := s.cfg.Store.Touch(ctx, rec.ID, now, ip, staleBefore); err != nil {
-		s.observe(ctx, OutcomeTouchFailed, rec.Kind, tokenID)
+	bg := context.WithoutCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tctx, cancel := context.WithTimeout(bg, touchWriteTimeout)
+		defer cancel()
+		if err := s.cfg.Store.Touch(tctx, rec.ID, now, ip, staleBefore); err != nil {
+			s.observe(bg, OutcomeTouchFailed, rec.Kind, tokenID)
+		}
+	}()
+	wait := time.NewTimer(touchTimeout)
+	defer wait.Stop()
+	select {
+	case <-done:
+	case <-wait.C:
 	}
 }
 
@@ -341,7 +387,7 @@ func (s *Service) withFreshID(ctx context.Context, prefix string, rec *Record, s
 	for attempt := 0; ; attempt++ {
 		id, raw, err := newToken(s.cfg.Rand, prefix)
 		if err != nil {
-			return err
+			return s.writeErr(ctx, err)
 		}
 		rec.ID, rec.Hash, *secret = id, hashToken(raw), raw
 		err = s.cfg.Store.Write(ctx, fn)
@@ -368,6 +414,10 @@ func (s *Service) writeErr(ctx context.Context, err error) error {
 		return ErrUnavailable
 	}
 }
+
+// errCorruptRow marks a stored row that cannot be used. Like any other
+// store failure it reaches the caller as ErrUnavailable.
+var errCorruptRow = errors.New("symbolon: corrupt token row")
 
 // errEventRejected wraps an OnEvent error so it is returned as the host's
 // own error, not as a store outage.
@@ -431,7 +481,7 @@ func (s *Service) checkIssue(req IssueRequest, now time.Time) (Scopes, error) {
 }
 
 func (s *Service) checkScopes(in []Scope) (Scopes, error) {
-	scopes, ok := canonicalScopes(in)
+	scopes, ok := CanonicalScopes(in)
 	if !ok || len(scopes) == 0 || len(scopes) > MaxScopesPerToken {
 		return nil, invalidField(fieldScopes)
 	}
@@ -619,12 +669,22 @@ func (s *Service) rotate(ctx context.Context, req RotateRequest, oldID string, n
 			if old.RevokedAt != nil || !now.Before(old.ExpiresAt) {
 				return ErrRevoked
 			}
+			// The replacement carries the prefix configured for the kind
+			// today: a renamed prefix must not mint a token Verify can no
+			// longer parse, and a kind no longer configured is not renewed.
+			prefix, ok := s.formats.prefixOf(old.Kind)
+			if !ok {
+				return invalidField(fieldKind)
+			}
 			stored, ok := parseStoredScopes(old.Scopes)
+			if !ok {
+				return errCorruptRow
+			}
 			scopes := stored.intersect(s.allowed)
-			if !ok || len(scopes) == 0 {
+			if len(scopes) == 0 {
 				return invalidField(fieldScopes)
 			}
-			id, raw, err := newToken(s.cfg.Rand, old.Prefix)
+			id, raw, err := newToken(s.cfg.Rand, prefix)
 			if err != nil {
 				return err
 			}
@@ -641,7 +701,7 @@ func (s *Service) rotate(ctx context.Context, req RotateRequest, oldID string, n
 				return ErrRevoked
 			}
 			out = old
-			out.ID, out.Hash, out.HashAlg, out.Scopes = id, hashToken(raw), HashAlgSHA256, scopes.String()
+			out.ID, out.Prefix, out.Hash, out.HashAlg, out.Scopes = id, prefix, hashToken(raw), HashAlgSHA256, scopes.String()
 			out.CreatedAt, out.ExpiresAt = now, req.ExpiresAt.UTC().Truncate(timePrecision)
 			out.LastUsedAt, out.LastUsedIP, out.RevokedAt, out.RevokedReason, out.ReplacedBy = nil, "", nil, "", ""
 			secret = raw
@@ -734,6 +794,9 @@ func encodeCursor(at time.Time, id string) string {
 }
 
 func decodeCursor(c string) (time.Time, string, bool) {
+	if len(c) > maxCursorLen {
+		return time.Time{}, "", false
+	}
 	b, err := base64.RawURLEncoding.DecodeString(c)
 	if err != nil {
 		return time.Time{}, "", false

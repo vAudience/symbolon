@@ -35,6 +35,12 @@ var (
 	ErrSchemaNewer = errors.New("sqlstore: the database schema is newer than this release")
 	// ErrReadOnlyHandle: Migrate was handed a SQLite query_only handle.
 	ErrReadOnlyHandle = errors.New("sqlstore: Migrate needs a writable handle, not a query_only one")
+	// ErrNoBusyTimeout: the SQLite writer handle has busy_timeout 0, so a
+	// write transaction that meets another one fails at once instead of
+	// waiting its turn (Rotate's "one winner, the others ErrRevoked" would
+	// become "one winner, the others ErrUnavailable"). Set it in the DSN,
+	// e.g. _pragma=busy_timeout(5000), so every pooled connection has it.
+	ErrNoBusyTimeout = errors.New("sqlstore: the SQLite writer needs a busy_timeout")
 )
 
 //go:embed migrations
@@ -57,15 +63,18 @@ const (
     applied_at TEXT NOT NULL
 )`
 
-	sqlPGVersionTableExists = `SELECT COUNT(*) FROM information_schema.tables
-WHERE table_schema = current_schema() AND table_name = 'symbolon_schema_version'`
+	// to_regclass resolves through search_path regardless of privileges,
+	// so a role that may not read the table gets a permission error from
+	// the next query instead of a false "never migrated".
+	sqlPGVersionTableExists     = `SELECT CASE WHEN to_regclass('symbolon_schema_version') IS NULL THEN 0 ELSE 1 END`
 	sqlSQLiteVersionTableExists = `SELECT COUNT(*) FROM sqlite_master
 WHERE type = 'table' AND name = 'symbolon_schema_version'`
 
 	sqlMaxVersion    = `SELECT COALESCE(MAX(version), 0) FROM symbolon_schema_version`
 	sqlInsertVersion = `INSERT INTO symbolon_schema_version (version, applied_at) VALUES ($1, $2)`
 
-	sqlSQLiteQueryOnly = `PRAGMA query_only`
+	sqlSQLiteQueryOnly   = `PRAGMA query_only`
+	sqlSQLiteBusyTimeout = `PRAGMA busy_timeout`
 )
 
 // migrations reads the embedded tree of one dialect, in version order.
@@ -141,6 +150,13 @@ func Migrate(ctx context.Context, db *sql.DB, d Dialect) error {
 		}
 		if queryOnly != 0 {
 			return ErrReadOnlyHandle
+		}
+		var busy int
+		if err := db.QueryRowContext(ctx, sqlSQLiteBusyTimeout).Scan(&busy); err != nil {
+			return err
+		}
+		if busy <= 0 {
+			return ErrNoBusyTimeout
 		}
 		return withImmediate(ctx, db, func(conn *sql.Conn) error {
 			return applyMigrations(ctx, conn, sqlSQLiteCreateVersion, ms)

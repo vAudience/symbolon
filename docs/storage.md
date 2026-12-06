@@ -12,6 +12,16 @@ driver and modernc.org/sqlite; lib/pq and mattn/go-sqlite3 speak the same SQL.
 | `Writer`  | runs every write. On SQLite it may be a single-connection handle.                         |
 | `Reader`  | runs `Get` and `List`; defaults to `Writer`. On SQLite it may be a `query_only` pool.     |
 
+**`Reader` must see the writer's commits.** Verify reads on it, so a revocation takes effect only once
+the reader sees it. A PostgreSQL streaming replica as `Reader` keeps revoked tokens working for as
+long as it lags. Use the primary, or a pool on it, unless that delay is acceptable.
+
+**SQLite writers need a `busy_timeout`.** Write transactions wait for each other only while the busy
+timeout lasts. Without one, a second concurrent writer fails at once, and Rotate's "the others get
+`ErrRevoked`" becomes "the others get `ErrUnavailable`". Set it in the DSN so every pooled
+connection has it (modernc: `_pragma=busy_timeout(5000)`). `Migrate` refuses a writer handle without
+one (`ErrNoBusyTimeout`).
+
 SQLite write transactions run on a dedicated connection opened with `BEGIN IMMEDIATE`, so the write
 lock is taken before anything is read. A `_txlock=immediate` DSN option is therefore not needed,
 and does no harm. If a transaction does not commit, the store rolls it back under a context that
@@ -58,6 +68,10 @@ if err := sqlstore.Migrate(ctx, writerDB, sqlstore.DialectPostgres); err != nil 
 - **Pass a handle without `statement_timeout`.** A migration that waits for the lock must not be
   canceled by the timeout. Bound the wait with the context instead.
 - **Never on a `query_only` handle.** On SQLite, Migrate refuses one (`ErrReadOnlyHandle`).
+- **Driver errors pass through.** `Migrate`, `SchemaVersion` and `Check` return the driver's errors
+  as they are, and these can name the host, user and database. They are meant for start-up logs and
+  readiness probes, so never echo them to clients. The request-path calls (Verify, Issue, Revoke,
+  List) collapse every store error to `ErrUnavailable`.
 
 `sqlstore.SchemaVersion(ctx, db, dialect)` reads the version and writes nothing: a database Migrate
 never touched is version 0. `Store.Check(ctx)` returns `ErrSchemaOutdated` while the schema is older
@@ -81,7 +95,7 @@ than this release needs. Hosts that migrate from a separate job call it from the
 It runs on:
 
 - SQLite with a plain handle
-- SQLite with split handles exactly as askur opens them: a WAL writer with one connection and
+- SQLite with split handles as a production host opens them: a WAL writer with one connection and
   `_txlock=immediate`, and a `query_only` reader pool
 - PostgreSQL in a container (`make integration`)
 

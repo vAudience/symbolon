@@ -469,9 +469,11 @@ func testLifecycle(t *testing.T, h Harness) {
 	require.NoError(t, err)
 	assert.Equal(t, iss.Token.ID, p.TokenID)
 	assert.Equal(t, symbolon.Scopes{ScopeRead, ScopeWrite}, p.Scopes)
-	tok, err := k.Store.Get(ctx, strings.TrimPrefix(iss.Token.ID, symbolon.TokenIDPrefix))
-	require.NoError(t, err)
-	assert.Equal(t, "192.0.2.9", tok.LastUsedIP, "a v4-mapped address is stored unmapped")
+	// The last-used write may finish after Verify returned.
+	assert.Eventually(t, func() bool {
+		tok, err := k.Store.Get(ctx, strings.TrimPrefix(iss.Token.ID, symbolon.TokenIDPrefix))
+		return err == nil && tok.LastUsedIP == "192.0.2.9"
+	}, 5*time.Second, 10*time.Millisecond, "a v4-mapped address is stored unmapped")
 
 	k.Clock.Advance(time.Hour)
 	rot, err := k.Service.Rotate(ctx, symbolon.RotateRequest{OrgID: OrgA, TokenID: iss.Token.ID, ExpiresAt: k.Clock.Now().Add(time.Hour)})

@@ -74,15 +74,18 @@ would favour the first eight characters.
    access.
 2. The kind must be one the caller accepts (default: `pat` only).
 3. Look up the id on the read handle.
-4. Compare hashes. A wrong secret is reported as `mismatch` even when the row is revoked or expired,
+4. The stored hash must use a known algorithm and be well formed; anything else is `corrupt`.
+5. Compare hashes. A wrong secret is reported as `mismatch` even when the row is revoked or expired,
    so a guesser learns nothing about the row's state.
-5. The stored kind, prefix, hash algorithm and scopes must be well formed; anything else is
-   `corrupt`.
-6. Then revoked, then expired (`now >= expires_at`).
-7. Then the host's `CheckSubject`.
-8. The principal's scopes are the stored scopes still in the host's current scope set.
-9. The last-used time (and, with `RecordIP`, the client address) is written at most once per
-   `LastUsedInterval`. A failed write never refuses the token.
+6. The stored kind and prefix must match the token, and the stored scopes must parse; anything
+   else is `corrupt`.
+7. Then revoked, then expired (`now >= expires_at`).
+8. Then the host's `CheckSubject`.
+9. The principal's scopes are the stored scopes still in the host's current scope set.
+10. The last-used time (and, with `RecordIP`, the client address) is written at most once per
+    `LastUsedInterval`. A failed write never refuses the token. Verify waits at most 250 ms for the
+    write and leaves it running in the background if it takes longer, so a locked SQLite file can't
+    hold requests for its whole busy timeout.
 
 [errors.md](errors.md) lists what each outcome returns.
 
@@ -95,4 +98,5 @@ host registers the closed set in `Config.Scopes`:
 - Issue refuses any scope outside the set.
 - Tokens store their scopes sorted and deduplicated, at most 32 of them.
 - A scope the host later removes stops granting anything at the next Verify.
-- Rotate narrows a token to the scopes still granted.
+- Rotate narrows a token to the scopes still granted, and refuses to rotate one with no scope left
+  (`RequestError{Field: "Scopes"}`).

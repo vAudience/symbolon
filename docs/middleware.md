@@ -21,12 +21,18 @@ Inside the handler, `middleware.PrincipalFrom(r.Context())` returns the principa
 | Request                                                          | Response                                                                     |
 |------------------------------------------------------------------|------------------------------------------------------------------------------|
 | No `Authorization` header, an empty one, or another scheme       | 401, `WWW-Authenticate: Bearer realm="…"[, resource_metadata="…"]`, no error code |
-| `Authorization` repeated, `Bearer` without exactly one token, header over 512 bytes, or `access_token` in the query | 400, `error="invalid_request"` |
+| `Authorization` repeated; `Bearer` not followed by exactly one space and one token (a tab, extra spaces, two tokens); a Bearer header over 512 bytes; or `access_token` in the query | 400, `error="invalid_request"` |
 | Token refused (any Verify refusal)                               | 401, `error="invalid_token"`, plus `resource_metadata`                       |
 | Authenticated, but a required scope is missing                   | 403, `error="insufficient_scope", scope="…"`, plus `resource_metadata`       |
-| Store unavailable, or too slow for the request's deadline        | 503, `Retry-After: 5`, no challenge                                          |
+| Store unavailable, too slow for the request's deadline, or the request canceled | 503, `Retry-After: 5`, no challenge                           |
 | `RequireScopes` without `Authenticate` before it                 | 500: a wiring error, not a client error                                      |
-| The client canceled the request                                  | nothing is written                                                           |
+
+A canceled request still gets its 503. Returning without a status would make `net/http` send an
+empty 200, and a cancellation may come from a proxy or from the host itself rather than from a
+client that left. The Observer still counts it as `canceled`, not as an outage.
+
+`RequireScopes` panics at start-up when it is given no scope, or a scope that breaks the grammar.
+The scopes it reports in the challenge are canonical: sorted, without duplicates.
 
 - Every refusal carries `Cache-Control: no-store`.
 - No `error_description` is sent. The code says enough, and a description is one more place for
@@ -35,9 +41,11 @@ Inside the handler, `middleware.PrincipalFrom(r.Context())` returns the principa
 ## Header parsing
 
 - Only one `Authorization` header is accepted.
-- The scheme is compared case-insensitively in **ASCII only**. Unicode folding would accept
-  `Bearer` spelled with U+212A KELVIN SIGN.
-- The scheme and the token are separated by exactly one space: no tab, and no space before or after.
+- The scheme runs up to the first space or tab, and is compared case-insensitively in **ASCII only**.
+  Unicode folding would accept `Bearer` spelled with U+212A KELVIN SIGN. Any other scheme (Basic,
+  Negotiate, …) is answered with the bare challenge whatever its length.
+- After `Bearer` comes exactly one space and then the token: no tab, and nothing after the token.
+  The 512-byte cap applies to Bearer headers.
 - The token must be an RFC 7235 `token68`.
 - A token in the query string (`access_token=`) is refused rather than ignored: it is already in
   access logs and browser history, and the client must learn that the token is burnt. Form bodies
@@ -55,7 +63,7 @@ reference implementation.
 | `ResourceMetadata` | the RFC 9728 metadata URL. An absolute `https` URL without user info, fragment, `"`, `\` or control characters. |
 | `AcceptKinds`      | passed to Verify; empty means personal access tokens only. Never list `refresh`.                             |
 | `ClientIP`         | extracts the client address for last-used tracking. symbolon can't know which proxies a host trusts, so it never reads `X-Forwarded-For` itself. Nil records no address. |
-| `ErrorWriter`      | writes refusal bodies (askur's JSON envelope, for example). It receives a `Failure` with the status, code and required scope, and must call `WriteHeader(f.Status)`. The headers are already set. Nil writes the status alone. |
+| `ErrorWriter`      | writes refusal bodies (a host's JSON error envelope, for example). It receives a `Failure` with the status, code and required scope. The headers are already set. If it writes a body without calling `WriteHeader`, or writes nothing at all, the refusal still goes out with `f.Status`, never as 200. Nil writes the status alone. |
 | `Observer`         | receives `insufficient_scope`; pass the Observer given to `symbolon.Config`.                                 |
 
 ## Rate limiting

@@ -90,15 +90,15 @@ type kindFormat struct {
 
 func newFormatSet(kinds map[Kind]Format) (formatSet, error) {
 	if len(kinds) == 0 {
-		return nil, invalidConfig("Kinds")
+		return nil, invalidConfig(cfgKinds)
 	}
 	var fs formatSet
 	for k, f := range kinds {
 		if !knownKinds[k] {
-			return nil, invalidConfig("Kinds")
+			return nil, invalidConfig(cfgKinds)
 		}
 		if !validPrefix(f.Prefix) {
-			return nil, invalidConfig("Kinds.Prefix")
+			return nil, invalidConfig(cfgKindsPrefix)
 		}
 		fs = append(fs, kindFormat{kind: k, prefix: f.Prefix})
 	}
@@ -113,7 +113,7 @@ func newFormatSet(kinds map[Kind]Format) (formatSet, error) {
 	for i := range fs {
 		for j := range fs {
 			if i != j && (fs[i].prefix == fs[j].prefix || strings.HasPrefix(fs[i].prefix, fs[j].prefix+prefixSeparator)) {
-				return nil, invalidConfig("Kinds.Prefix")
+				return nil, invalidConfig(cfgKindsPrefix)
 			}
 		}
 	}

@@ -30,5 +30,7 @@ Before v1, only the latest release receives fixes.
 - **Which proxy headers to trust** for the client address (`middleware.Options.ClientIP`).
 - **Token ids are not secret.** Response timing can reveal whether an id exists. The secret, not the
   id, authenticates.
+- **The read handle must see revocations.** Verify reads from `sqlstore.Options.Reader`. A lagging
+  replica there delays revocation ([docs/storage.md](docs/storage.md#options)).
 - **Write access to the database is total access.** Anyone who can write the token table can mint a
   token. symbolon does not defend against a compromised database writer ([ADR-002](ADRs.md)).

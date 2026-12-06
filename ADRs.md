@@ -55,9 +55,9 @@ reviewed feature.
 
 ## ADR-004 — Self-migrating, expand-only storage with split handles (2026-12-06)
 
-**Context.** symbolon lives inside host databases that have their own migration tools (askur uses
-golang-migrate), and hosts run SQLite with split handles: a single-connection writer and a
-`query_only` reader pool.
+**Context.** symbolon lives inside host databases that have their own migration tools (golang-migrate
+and the like), and hosts run SQLite with split handles: a single-connection writer and a `query_only`
+reader pool.
 
 **Decision.**
 - **Migrations.** `sqlstore.Migrate` owns symbolon's tables and its own version table. It runs one
@@ -93,13 +93,15 @@ golang-migrate), and hosts run SQLite with split handles: a single-connection wr
   never the value.
 - **Verify.** Verify returns only `ErrInvalid`, `ErrUnavailable` or the context's error. The precise
   outcome goes to an `Observer`, from a closed set that is safe as a metric label.
-- **Deadlines.** A deadline that passes while waiting for the store is an outage (`ErrUnavailable`,
-  wrapping `context.DeadlineExceeded`). A cancellation by the client is not.
+- **Deadlines.** A deadline that passes while waiting for the store, or for `CheckSubject`, is an
+  outage (`ErrUnavailable`, wrapping `context.DeadlineExceeded`). A cancellation is reported as
+  `canceled`, not as an outage. The middleware still answers it with a 503 rather than an implicit
+  200.
 - **Changes.** Changes are reported to `OnEvent` inside the write transaction, with its executor, so
   a host's audit row commits or rolls back with the token change.
 - **Logging.** The library never logs.
 
 **Consequence.**
-- Hosts (askur first) map the sentinels to their own error codes.
+- Hosts map the sentinels to their own error codes.
 - Metrics and audit stay the host's.
 - A careless host that echoes errors still leaks nothing useful.
