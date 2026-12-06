@@ -72,7 +72,7 @@ func TestDevice_NeedsDeviceFormatsAndADeviceStore(t *testing.T) {
 	k, _ := kit(t, func(c *symbolon.Config) { delete(c.Kinds, symbolon.KindDevice) })
 	_, err := deviceStart(ctx, k.Service)
 	require.ErrorIs(t, err, symbolon.ErrInvalidConfig, "no device code format")
-	_, err = k.Service.PollDevice(ctx, "x")
+	_, err = k.Service.PollDevice(ctx, "x", "askur-cli")
 	require.ErrorIs(t, err, symbolon.ErrInvalidConfig)
 
 	k, _ = kit(t, func(c *symbolon.Config) { c.Store = storeOnly{c.Store} })
@@ -242,9 +242,9 @@ func TestDevice_ExpiryEndsEveryPath(t *testing.T) {
 	require.ErrorIs(t, err, symbolon.ErrNotFound)
 	_, err = k.Service.ApproveDevice(ctx, approveReq(k, late))
 	require.ErrorIs(t, err, symbolon.ErrNotFound, "an expired grant cannot be approved")
-	_, err = k.Service.PollDevice(ctx, late.DeviceCode.Reveal())
+	_, err = k.Service.PollDevice(ctx, late.DeviceCode.Reveal(), "askur-cli")
 	require.ErrorIs(t, err, symbolon.ErrExpiredToken)
-	_, err = k.Service.PollDevice(ctx, approvedLate.DeviceCode.Reveal())
+	_, err = k.Service.PollDevice(ctx, approvedLate.DeviceCode.Reveal(), "askur-cli")
 	require.ErrorIs(t, err, symbolon.ErrExpiredToken, "an approval not exchanged in time expires too")
 
 	// The approved token's own expiry can pass before the device polls.
@@ -255,7 +255,7 @@ func TestDevice_ExpiryEndsEveryPath(t *testing.T) {
 	_, err = k.Service.ApproveDevice(ctx, req)
 	require.NoError(t, err)
 	k.Clock.Advance(2 * time.Minute)
-	_, err = k.Service.PollDevice(ctx, short.DeviceCode.Reveal())
+	_, err = k.Service.PollDevice(ctx, short.DeviceCode.Reveal(), "askur-cli")
 	require.ErrorIs(t, err, symbolon.ErrExpiredToken, "never mint a token that is already expired")
 }
 
@@ -284,7 +284,7 @@ func TestDevice_DenialIsFinal(t *testing.T) {
 	_, err = k.Service.ApproveDevice(ctx, approveReq(k, auth))
 	require.ErrorIs(t, err, symbolon.ErrNotFound, "a denied grant cannot be approved")
 	for range 3 {
-		_, err = k.Service.PollDevice(ctx, auth.DeviceCode.Reveal())
+		_, err = k.Service.PollDevice(ctx, auth.DeviceCode.Reveal(), "askur-cli")
 		require.ErrorIs(t, err, symbolon.ErrAccessDenied, "every poll after a denial, without slow_down")
 	}
 }
@@ -305,10 +305,10 @@ func TestAdversarial_PollRefusesForeignCodes(t *testing.T) {
 		"wrong secret": forged,
 		"unknown id":   symbolon.ForgeToken(storetest.PrefixDevice, "zzzzzzzzzzzz", strings.Repeat("A", symbolon.SecretLength)),
 	} {
-		_, err := k.Service.PollDevice(ctx, code)
+		_, err := k.Service.PollDevice(ctx, code, "askur-cli")
 		require.ErrorIs(t, err, symbolon.ErrInvalidGrant, name)
 	}
-	_, err = k.Service.PollDevice(ctx, raw)
+	_, err = k.Service.PollDevice(ctx, raw, "askur-cli")
 	require.ErrorIs(t, err, symbolon.ErrAuthorizationPending, "refused codes recorded no poll on the real grant")
 }
 
@@ -320,7 +320,7 @@ func TestPollDevice_ClosedStoreFailsClosed(t *testing.T) {
 	_, err = k.Service.ApproveDevice(ctx, approveReq(k, auth))
 	require.NoError(t, err)
 	require.NoError(t, h.Writer.Close())
-	_, err = k.Service.PollDevice(ctx, auth.DeviceCode.Reveal())
+	_, err = k.Service.PollDevice(ctx, auth.DeviceCode.Reveal(), "askur-cli")
 	require.ErrorIs(t, err, symbolon.ErrUnavailable)
 	_, err = k.Service.LookupUserCode(ctx, auth.UserCode)
 	require.ErrorIs(t, err, symbolon.ErrUnavailable)
@@ -388,7 +388,7 @@ func TestStartDevice_PurgesLongExpiredGrants(t *testing.T) {
 	old, err := deviceStart(ctx, k.Service)
 	require.NoError(t, err)
 	k.Clock.Advance(symbolon.DefaultDeviceCodeLifetime + 30*time.Minute)
-	_, err = k.Service.PollDevice(ctx, old.DeviceCode.Reveal())
+	_, err = k.Service.PollDevice(ctx, old.DeviceCode.Reveal(), "askur-cli")
 	require.ErrorIs(t, err, symbolon.ErrExpiredToken, "kept for a while after expiry")
 	_, err = deviceStart(ctx, k.Service)
 	require.NoError(t, err)
@@ -416,10 +416,10 @@ func TestPollDevice_WrongCodesNeverTakeTheWriteLock(t *testing.T) {
 		"unknown id":   symbolon.ForgeToken(storetest.PrefixDevice, "zzzzzzzzzzzz", strings.Repeat("A", symbolon.SecretLength)),
 		"wrong secret": symbolon.ForgeToken(storetest.PrefixDevice, id, strings.Repeat("A", symbolon.SecretLength)),
 	} {
-		_, err := k.Service.PollDevice(ctx, code)
+		_, err := k.Service.PollDevice(ctx, code, "askur-cli")
 		require.ErrorIs(t, err, symbolon.ErrInvalidGrant, "%s: refused on the read path, the closed writer untouched", name)
 	}
-	_, err = k.Service.PollDevice(ctx, raw)
+	_, err = k.Service.PollDevice(ctx, raw, "askur-cli")
 	require.ErrorIs(t, err, symbolon.ErrUnavailable, "the real code does reach the writer")
 }
 
@@ -444,8 +444,27 @@ func TestPollDevice_TightenedLifetimeAppliesAtTheExchange(t *testing.T) {
 	})
 	require.NoError(t, err)
 	tight := mk(24 * time.Hour)
-	iss, err := tight.PollDevice(ctx, auth.DeviceCode.Reveal())
+	iss, err := tight.PollDevice(ctx, auth.DeviceCode.Reveal(), "askur-cli")
 	require.NoError(t, err)
 	assert.True(t, iss.Token.ExpiresAt.Equal(clock.Now().Truncate(time.Microsecond).Add(24*time.Hour)),
 		"the expiry is clamped to the lifetime configured at the exchange")
+}
+
+// TestPollDevice_BindsTheCodeToItsClient: a code issued to one client is
+// invalid_grant for another (RFC 8628 §3.4), and the grant stays usable by
+// its own client.
+func TestPollDevice_BindsTheCodeToItsClient(t *testing.T) {
+	k, _ := kit(t, nil)
+	ctx := context.Background()
+	auth, err := deviceStart(ctx, k.Service)
+	require.NoError(t, err)
+	_, err = k.Service.ApproveDevice(ctx, approveReq(k, auth))
+	require.NoError(t, err)
+	for _, other := range []string{"", "other-cli", "askur-cli "} {
+		_, err = k.Service.PollDevice(ctx, auth.DeviceCode.Reveal(), other)
+		require.ErrorIs(t, err, symbolon.ErrInvalidGrant, "client %q", other)
+	}
+	iss, err := k.Service.PollDevice(ctx, auth.DeviceCode.Reveal(), "askur-cli")
+	require.NoError(t, err)
+	assert.Equal(t, "askur-cli", iss.Token.ClientID)
 }

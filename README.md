@@ -5,7 +5,7 @@ recognise, the device authorization grant (RFC 8628) for pairing command-line to
 `net/http` middleware, and PostgreSQL and SQLite storage. A later release adds an OAuth 2.1
 authorization server that meets the MCP authorization spec, behind **any** OIDC login.
 
-> Status: **v0.2.0, pre-release.** The API may change before v1. Scope: [`docs/SCOPE.md`](docs/SCOPE.md).
+> Status: **v0.3.0, pre-release.** The API may change before v1. Scope: [`docs/SCOPE.md`](docs/SCOPE.md).
 
 ## Why
 

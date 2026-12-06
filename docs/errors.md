@@ -20,7 +20,7 @@ symbolon returns standard Go errors and never logs. Test them with `errors.Is` a
 | `ErrSlowDown`          | PollDevice                          | Polled before the interval passed; the interval grew by 5 s. `slow_down`. |
 | `ErrExpiredToken`      | PollDevice                          | The grant, or the approved token expiry, passed before the exchange. `expired_token`. |
 | `ErrAccessDenied`      | PollDevice                          | The person denied the grant. `access_denied`.                      |
-| `ErrInvalidGrant`      | PollDevice                          | Malformed, unknown, wrong or already exchanged device code. `invalid_grant`. |
+| `ErrInvalidGrant`      | PollDevice                          | Malformed, unknown, wrong or already exchanged device code, or one issued to another client. `invalid_grant`. |
 | `ErrTooManyPending`    | StartDevice                         | `Device.MaxPending` grants are pending. Retry later.               |
 | `sqlstore.ErrSchemaNewer`    | `sqlstore.Migrate`            | A newer symbolon already migrated this database. It still serves; it is not migrated. |
 | `sqlstore.ErrReadOnlyHandle` | `sqlstore.Migrate`            | Migrate was given a SQLite `query_only` handle.                    |

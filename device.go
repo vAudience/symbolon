@@ -497,8 +497,9 @@ func (s *Service) DenyDevice(ctx context.Context, req DenyDeviceRequest) (Device
 // one of ErrAuthorizationPending, ErrSlowDown, ErrExpiredToken,
 // ErrAccessDenied or ErrInvalidGrant (docs/device.md), or ErrUnavailable.
 // The token is minted here, never stored for pickup, so a database read
-// cannot leak it.
-func (s *Service) PollDevice(ctx context.Context, deviceCode string) (Issued, error) {
+// cannot leak it. clientID is the polling client: a code issued to another
+// client is ErrInvalidGrant (RFC 8628 §3.4 binds the code to its client).
+func (s *Service) PollDevice(ctx context.Context, deviceCode, clientID string) (Issued, error) {
 	if _, err := s.deviceStore(); err != nil {
 		return Issued{}, err
 	}
@@ -526,6 +527,9 @@ func (s *Service) PollDevice(ctx context.Context, deviceCode string) (Issued, er
 		}
 		return Issued{}, ErrInvalidGrant
 	}
+	if pre.ClientID != clientID {
+		return Issued{}, ErrInvalidGrant
+	}
 	now := s.now()
 	var (
 		out     Record
@@ -551,7 +555,7 @@ func (s *Service) PollDevice(ctx context.Context, deviceCode string) (Issued, er
 		if err != nil {
 			return err
 		}
-		if !matched {
+		if !matched || g.ClientID != clientID {
 			outcome = ErrInvalidGrant
 			return nil
 		}

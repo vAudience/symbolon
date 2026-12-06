@@ -4,6 +4,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-07 - Device codes bound to their client
+
+### Changed
+- **Breaking:** `PollDevice(ctx, deviceCode, clientID)` takes the polling client's id. A code
+  issued to another client is `ErrInvalidGrant`, as RFC 8628 §3.4 requires. The check runs on
+  the read path, so a wrong client never takes the write lock or counts as a poll.
+
 ## [0.2.0] - 2026-12-06 - Device authorization grant
 
 ### Added

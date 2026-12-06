@@ -12,7 +12,8 @@ storage. The host provides the HTTP endpoints, the login and the approval page.
    - `DeviceCode`, a `Secret` the device keeps
    - `UserCode` (`XXXX-XXXX`), which the person types or scans
    - `ExpiresAt` and `Interval`
-2. The device polls the host's token endpoint. The host calls `PollDevice` with the device code.
+2. The device polls the host's token endpoint. The host calls `PollDevice` with the device code and
+   the client id the device sent.
    Until someone decides, it gets `ErrAuthorizationPending`.
 3. The person opens the host's approval page and signs in. The host calls `LookupUserCode` and
    shows the request: client, name hint, address, age and scopes. Call it only for signed-in
@@ -80,6 +81,7 @@ address. The user code is built for typing, not for withstanding unlimited guess
 | Condition, checked in this order                     | Returns                   | RFC 8628 error          |
 |------------------------------------------------------|---------------------------|-------------------------|
 | malformed, unknown or wrong device code              | `ErrInvalidGrant`         | `invalid_grant`         |
+| code issued to another client                        | `ErrInvalidGrant`         | `invalid_grant`         |
 | already exchanged                                    | `ErrInvalidGrant`         | `invalid_grant`         |
 | grant expired (approved or not)                      | `ErrExpiredToken`         | `expired_token`         |
 | denied                                               | `ErrAccessDenied`         | `access_denied`         |

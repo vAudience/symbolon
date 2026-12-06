@@ -279,7 +279,7 @@ func (f deviceFlow) approve(t *testing.T, mod func(*symbolon.ApproveDeviceReques
 }
 
 func (f deviceFlow) poll() (symbolon.Issued, error) {
-	return f.k.Service.PollDevice(context.Background(), f.auth.DeviceCode.Reveal())
+	return f.k.Service.PollDevice(context.Background(), f.auth.DeviceCode.Reveal(), "askur-cli")
 }
 
 func testDeviceLifecycle(t *testing.T, h Harness) {
