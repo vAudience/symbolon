@@ -8,9 +8,9 @@ go.work.sum
 
 # Private maintainer overlay: internal files live in a separate private repo
 # cloned to .private/ and symlinked in. Never commit them here.
-/.private/
+/.private
 /CLAUDE.md
 /CLAUDE.local.md
-/.claude/
-/plans/
-/memory/
+/.claude
+/plans
+/memory
