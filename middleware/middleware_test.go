@@ -257,3 +257,18 @@ func TestRequireScopes_PanicsOnMisuse(t *testing.T) {
 	assert.Panics(t, func() { m.RequireScopes(`items:read" x="y`) }, "a malformed scope would end up in a header")
 	assert.NotPanics(t, func() { m.RequireScopes("b:x", "a:y", "b:x") })
 }
+
+func TestAuthenticate_EarlyHintsDoNotReplaceTheRefusal(t *testing.T) {
+	e := newEnv(t, func(o *middleware.Options) {
+		o.ErrorWriter = func(w http.ResponseWriter, _ *http.Request, f middleware.Failure) {
+			w.WriteHeader(http.StatusEarlyHints)
+			w.WriteHeader(f.Status)
+		}
+	})
+	srv := httptest.NewServer(e.handler)
+	defer srv.Close()
+	resp, err := http.Get(srv.URL + "/items")
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+	assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+}

@@ -85,7 +85,8 @@ would favour the first eight characters.
 10. The last-used time (and, with `RecordIP`, the client address) is written at most once per
     `LastUsedInterval`. A failed write never refuses the token. Verify waits at most 250 ms for the
     write and leaves it running in the background if it takes longer, so a locked SQLite file can't
-    hold requests for its whole busy timeout.
+    hold requests for its whole busy timeout. At most one write per token, and 64 in total, are in
+    flight; further uses are covered by the write in flight or skipped (`touch_failed`).
 
 [errors.md](errors.md) lists what each outcome returns.
 

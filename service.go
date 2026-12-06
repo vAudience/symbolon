@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -43,6 +44,10 @@ const (
 	// request; drivers that ignore cancellation are bounded by their own
 	// busy timeout instead.
 	touchWriteTimeout = 5 * time.Second
+	// maxTouchesInFlight bounds the background last-used writes. When all
+	// slots are taken the write is skipped and reported as touch_failed:
+	// last-used is best effort, memory is not.
+	maxTouchesInFlight = 64
 )
 
 // Config field names in ConfigError.
@@ -100,6 +105,11 @@ type Service struct {
 	cfg     Config
 	formats formatSet
 	allowed map[Scope]bool
+	// touching holds the ids whose last-used write is in flight, so a hot
+	// token behind a slow writer gets one write, not one per request.
+	touching sync.Map
+	// touchSlots bounds the last-used writes in flight across all tokens.
+	touchSlots chan struct{}
 }
 
 // New validates cfg and returns a Service.
@@ -139,7 +149,7 @@ func New(cfg Config) (*Service, error) {
 	if cfg.Rand == nil {
 		cfg.Rand = rand.Reader
 	}
-	return &Service{cfg: cfg, formats: fs, allowed: allowed}, nil
+	return &Service{cfg: cfg, formats: fs, allowed: allowed, touchSlots: make(chan struct{}, maxTouchesInFlight)}, nil
 }
 
 func (s *Service) now() time.Time { return s.cfg.Clock().UTC().Truncate(timePrecision) }
@@ -255,13 +265,27 @@ func (s *Service) storeFailure(ctx context.Context, k Kind, tokenID string) erro
 // touch writes last-used when the stored value is stale. It never decides
 // the request, and it never holds it for long: the write runs on its own
 // goroutine under a context the request's cancellation cannot end, and
-// Verify waits for it at most touchTimeout. A driver busy-waiting on a
-// locked SQLite file does not honour cancellation, so a timeout on the call
-// alone would not bound the request. A write that fails after Verify
-// returned still reports OutcomeTouchFailed when it gives up.
+// Verify waits for it at most touchTimeout (or until the request ends). A
+// driver busy-waiting on a locked SQLite file does not honour cancellation,
+// so a timeout on the call alone would not bound the request. A write that
+// fails after Verify returned still reports OutcomeTouchFailed.
+//
+// At most one write per token is in flight, and at most maxTouchesInFlight
+// in total, so a slow writer under load costs a bounded number of
+// goroutines rather than one per request.
 func (s *Service) touch(ctx context.Context, rec Record, now time.Time, clientIP, tokenID string) {
 	staleBefore := now.Add(-s.cfg.LastUsedInterval)
 	if rec.LastUsedAt != nil && rec.LastUsedAt.After(staleBefore) {
+		return
+	}
+	if _, busy := s.touching.LoadOrStore(rec.ID, struct{}{}); busy {
+		return // the write already in flight records this use too
+	}
+	select {
+	case s.touchSlots <- struct{}{}:
+	default:
+		s.touching.Delete(rec.ID)
+		s.observe(ctx, OutcomeTouchFailed, rec.Kind, tokenID)
 		return
 	}
 	ip := ""
@@ -272,6 +296,11 @@ func (s *Service) touch(ctx context.Context, rec Record, now time.Time, clientIP
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		defer func() { <-s.touchSlots }()
+		defer s.touching.Delete(rec.ID)
+		// An Observer that panics must not take the process down from a
+		// goroutine no HTTP server recovers.
+		defer func() { _ = recover() }()
 		tctx, cancel := context.WithTimeout(bg, touchWriteTimeout)
 		defer cancel()
 		if err := s.cfg.Store.Touch(tctx, rec.ID, now, ip, staleBefore); err != nil {
@@ -283,6 +312,7 @@ func (s *Service) touch(ctx context.Context, rec Record, now time.Time, clientIP
 	select {
 	case <-done:
 	case <-wait.C:
+	case <-ctx.Done():
 	}
 }
 
@@ -404,7 +434,8 @@ func (s *Service) writeErr(ctx context.Context, err error) error {
 	switch {
 	case err == nil:
 		return nil
-	case errors.Is(err, ErrInvalidRequest), errors.Is(err, ErrNotFound), errors.Is(err, ErrRevoked):
+	case errors.Is(err, ErrInvalidRequest), errors.Is(err, ErrNotFound), errors.Is(err, ErrRevoked),
+		errors.Is(err, ErrKindNotConfigured):
 		return err
 	case ctx.Err() != nil:
 		return ctx.Err()
@@ -481,7 +512,7 @@ func (s *Service) checkIssue(req IssueRequest, now time.Time) (Scopes, error) {
 }
 
 func (s *Service) checkScopes(in []Scope) (Scopes, error) {
-	scopes, ok := CanonicalScopes(in)
+	scopes, ok := canonicalScopes(in)
 	if !ok || len(scopes) == 0 || len(scopes) > MaxScopesPerToken {
 		return nil, invalidField(fieldScopes)
 	}
@@ -674,7 +705,7 @@ func (s *Service) rotate(ctx context.Context, req RotateRequest, oldID string, n
 			// longer parse, and a kind no longer configured is not renewed.
 			prefix, ok := s.formats.prefixOf(old.Kind)
 			if !ok {
-				return invalidField(fieldKind)
+				return ErrKindNotConfigured
 			}
 			stored, ok := parseStoredScopes(old.Scopes)
 			if !ok {

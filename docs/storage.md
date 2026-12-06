@@ -19,8 +19,10 @@ long as it lags. Use the primary, or a pool on it, unless that delay is acceptab
 **SQLite writers need a `busy_timeout`.** Write transactions wait for each other only while the busy
 timeout lasts. Without one, a second concurrent writer fails at once, and Rotate's "the others get
 `ErrRevoked`" becomes "the others get `ErrUnavailable`". Set it in the DSN so every pooled
-connection has it (modernc: `_pragma=busy_timeout(5000)`). `Migrate` refuses a writer handle without
-one (`ErrNoBusyTimeout`).
+connection has it (modernc: `_pragma=busy_timeout(5000)`). That is the only supported way: a
+`PRAGMA` run once through `db.Exec` reaches only one pooled connection. `Migrate` refuses a writer
+handle whose connection has no busy timeout (`ErrNoBusyTimeout`). The check is best effort, because
+it can only see one connection.
 
 SQLite write transactions run on a dedicated connection opened with `BEGIN IMMEDIATE`, so the write
 lock is taken before anything is read. A `_txlock=immediate` DSN option is therefore not needed,

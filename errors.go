@@ -30,6 +30,10 @@ var (
 	// ErrSchemaOutdated: the database schema is older than this library
 	// needs; run sqlstore.Migrate.
 	ErrSchemaOutdated = errors.New("symbolon: database schema outdated")
+	// ErrKindNotConfigured: Rotate on a token whose kind is no longer in
+	// Config.Kinds. The request was fine; the host's configuration no
+	// longer issues that kind, so it is not renewed.
+	ErrKindNotConfigured = errors.New("symbolon: token kind no longer configured")
 	// ErrDuplicateID: a store refused an insert because the id exists.
 	// Issue retries with a fresh id; callers never see it.
 	ErrDuplicateID = errors.New("symbolon: duplicate token id")

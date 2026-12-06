@@ -35,9 +35,9 @@ func ParseScope(s string) (Scope, bool) {
 // Scopes is a set of scopes in canonical form: sorted, without duplicates.
 type Scopes []Scope
 
-// CanonicalScopes parses, deduplicates and sorts. ok is false when any
+// canonicalScopes parses, deduplicates and sorts. ok is false when any
 // entry breaks the grammar.
-func CanonicalScopes(in []Scope) (Scopes, bool) {
+func canonicalScopes(in []Scope) (Scopes, bool) {
 	seen := make(map[Scope]bool, len(in))
 	out := make(Scopes, 0, len(in))
 	for _, s := range in {
@@ -83,7 +83,7 @@ func parseStoredScopes(text string) (Scopes, bool) {
 	for i, p := range parts {
 		in[i] = Scope(p)
 	}
-	return CanonicalScopes(in)
+	return canonicalScopes(in)
 }
 
 // intersect keeps the scopes that are still in the host's closed set, so a

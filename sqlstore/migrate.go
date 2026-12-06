@@ -63,10 +63,12 @@ const (
     applied_at TEXT NOT NULL
 )`
 
-	// to_regclass resolves through search_path regardless of privileges,
-	// so a role that may not read the table gets a permission error from
-	// the next query instead of a false "never migrated".
-	sqlPGVersionTableExists     = `SELECT CASE WHEN to_regclass('symbolon_schema_version') IS NULL THEN 0 ELSE 1 END`
+	// to_regclass looks the table up in current_schema(), the schema
+	// CREATE TABLE IF NOT EXISTS writes to, without needing privileges on
+	// the table itself: a role that may not read it gets a permission error
+	// from the next query instead of a false "never migrated". (It still
+	// needs USAGE on the schema.)
+	sqlPGVersionTableExists     = `SELECT CASE WHEN to_regclass(quote_ident(current_schema()) || '.symbolon_schema_version') IS NULL THEN 0 ELSE 1 END`
 	sqlSQLiteVersionTableExists = `SELECT COUNT(*) FROM sqlite_master
 WHERE type = 'table' AND name = 'symbolon_schema_version'`
 
@@ -155,6 +157,9 @@ func Migrate(ctx context.Context, db *sql.DB, d Dialect) error {
 		if err := db.QueryRowContext(ctx, sqlSQLiteBusyTimeout).Scan(&busy); err != nil {
 			return err
 		}
+		// The pragma is per connection and this reads one of them: the
+		// check is best effort. Setting it in the DSN, which applies it to
+		// every pooled connection, is the only supported way.
 		if busy <= 0 {
 			return ErrNoBusyTimeout
 		}

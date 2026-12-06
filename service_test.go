@@ -12,7 +12,10 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -551,9 +554,8 @@ func TestRotate_UsesTheConfiguredPrefix(t *testing.T) {
 	_, err = dropped.Service.Rotate(context.Background(), symbolon.RotateRequest{
 		OrgID: storetest.OrgA, TokenID: rot.Token.ID, ExpiresAt: dropped.Clock.Now().Add(time.Hour),
 	})
-	var re *symbolon.RequestError
-	require.ErrorAs(t, err, &re)
-	assert.Equal(t, "Kind", re.Field, "a kind no longer configured is not renewed")
+	require.ErrorIs(t, err, symbolon.ErrKindNotConfigured, "a kind no longer configured is not renewed")
+	require.NotErrorIs(t, err, symbolon.ErrInvalidRequest, "the request itself was fine")
 	_, err = renamed.Service.Verify(context.Background(), rot.Secret.Reveal(), symbolon.VerifyRequest{})
 	require.NoError(t, err, "the refused rotation left the token alive")
 }
@@ -596,4 +598,59 @@ func TestList_RefusesAnOversizedCursor(t *testing.T) {
 	k, _ := kit(t, nil)
 	_, err := k.Service.List(context.Background(), symbolon.ListRequest{OrgID: storetest.OrgA, Cursor: strings.Repeat("A", 65)})
 	require.ErrorIs(t, err, symbolon.ErrInvalidRequest)
+}
+
+func TestVerify_TouchesAreBoundedPerToken(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hot.db")
+	db := openDB(t, path, 5000)
+	require.NoError(t, sqlstore.Migrate(context.Background(), db, sqlstore.DialectSQLite))
+	k := storetest.NewKit(t, storetest.Harness{Dialect: sqlstore.DialectSQLite, Writer: db, Reader: db}, nil)
+	iss := k.Issue(t, nil)
+	holder := openDB(t, path, 20)
+	conn, err := holder.Conn(context.Background())
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+	_, err = conn.ExecContext(context.Background(), `BEGIN IMMEDIATE`)
+	require.NoError(t, err)
+
+	base := runtime.NumGoroutine()
+	var wg sync.WaitGroup
+	for range 50 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := k.Service.Verify(context.Background(), iss.Secret.Reveal(), symbolon.VerifyRequest{})
+			assert.NoError(t, err)
+		}()
+	}
+	wg.Wait()
+	assert.LessOrEqual(t, runtime.NumGoroutine()-base, 3, "one background write for the hot token, not one per request")
+	_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+}
+
+func TestVerify_PanickingObserverDoesNotCrashTheTouch(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "panic.db")
+	db := openDB(t, path, 300)
+	require.NoError(t, sqlstore.Migrate(context.Background(), db, sqlstore.DialectSQLite))
+	var calls atomic.Int32
+	k := storetest.NewKit(t, storetest.Harness{Dialect: sqlstore.DialectSQLite, Writer: db, Reader: db}, func(c *symbolon.Config) {
+		c.Observer = observerFunc(func(_ context.Context, e symbolon.VerifyEvent) {
+			if e.Outcome == symbolon.OutcomeTouchFailed {
+				calls.Add(1)
+				panic("observer bug")
+			}
+		})
+	})
+	iss := k.Issue(t, nil)
+	holder := openDB(t, path, 20)
+	conn, err := holder.Conn(context.Background())
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+	_, err = conn.ExecContext(context.Background(), `BEGIN IMMEDIATE`)
+	require.NoError(t, err)
+	_, err = k.Service.Verify(context.Background(), iss.Secret.Reveal(), symbolon.VerifyRequest{})
+	require.NoError(t, err)
+	assert.Eventually(t, func() bool { return calls.Load() == 1 }, 5*time.Second, 20*time.Millisecond,
+		"the late touch_failed reached the Observer, whose panic was contained")
+	_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
 }

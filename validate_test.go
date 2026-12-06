@@ -42,7 +42,8 @@ func TestValidMetadata(t *testing.T) {
 	assert.False(t, validMetadata(json.RawMessage(`null`)), "null is not an object")
 	assert.False(t, validMetadata(json.RawMessage(`{"a":`)))
 	assert.False(t, validMetadata(json.RawMessage("{\"a\":\"\xff\"}")), "invalid UTF-8, which PostgreSQL refuses")
-	assert.False(t, validMetadata(json.RawMessage(`{"a":"\u0000"}`)), "an escaped NUL")
+	assert.False(t, validMetadata(json.RawMessage("{\"a\":\"\x00\"}")), "a raw NUL")
+	assert.True(t, validMetadata(json.RawMessage(`{"a":"\\u0000"}`)), "an escaped backslash before u0000 is plain text")
 	assert.False(t, validMetadata(json.RawMessage(`{"a":"`+strings.Repeat("x", MaxMetadataBytes)+`"}`)))
 }
 

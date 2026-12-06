@@ -90,9 +90,9 @@ func validMetadata(m json.RawMessage) bool {
 		return false
 	}
 	// json.Valid accepts invalid UTF-8 inside strings, and PostgreSQL
-	// refuses it (and NUL) in a TEXT column: the insert would fail and read
-	// as a store outage.
-	if !utf8.Valid(m) || bytes.IndexByte(m, 0) >= 0 || bytes.Contains(m, []byte(`\u0000`)) {
+	// refuses it in a TEXT column: the insert would fail and read as a store
+	// outage. (A raw NUL is never valid JSON, so json.Valid refused it.)
+	if !utf8.Valid(m) {
 		return false
 	}
 	var obj map[string]json.RawMessage

@@ -22,6 +22,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -80,9 +81,10 @@ type Failure struct {
 	Scope string
 }
 
-// ErrorWriter writes the body of a refusal. It must call
-// w.WriteHeader(f.Status). WWW-Authenticate, Retry-After and
-// Cache-Control are set before it runs.
+// ErrorWriter writes the body of a refusal. WWW-Authenticate, Retry-After
+// and Cache-Control are set before it runs. The refusal goes out with
+// f.Status whether or not it calls WriteHeader; a different final status
+// it sets wins. Reach Flush or Hijack through http.NewResponseController.
 type ErrorWriter func(w http.ResponseWriter, r *http.Request, f Failure)
 
 // Options configures a Middleware.
@@ -291,10 +293,19 @@ func (m *Middleware) Authenticate(next http.Handler) http.Handler {
 // no scope or a scope that breaks the grammar: both are programming errors,
 // found at start-up, and a malformed scope would end up in a header.
 func (m *Middleware) RequireScopes(scopes ...symbolon.Scope) func(http.Handler) http.Handler {
-	canonical, ok := symbolon.CanonicalScopes(scopes)
-	if !ok || len(canonical) == 0 {
+	canonical := make(symbolon.Scopes, 0, len(scopes))
+	for _, sc := range scopes {
+		if _, ok := symbolon.ParseScope(string(sc)); !ok {
+			panic(errRequireScopes)
+		}
+		if !canonical.Has(sc) {
+			canonical = append(canonical, sc)
+		}
+	}
+	if len(canonical) == 0 {
 		panic(errRequireScopes)
 	}
+	slices.Sort(canonical)
 	scopes = canonical
 	required := canonical.String()
 	return func(next http.Handler) http.Handler {
@@ -360,6 +371,12 @@ func (s *statusWriter) WriteHeader(code int) {
 	if s.wrote {
 		return
 	}
+	// Informational responses (103 Early Hints) precede the final status;
+	// they must not count as it.
+	if code >= http.StatusContinue && code < http.StatusOK && code != http.StatusSwitchingProtocols {
+		s.ResponseWriter.WriteHeader(code)
+		return
+	}
 	s.wrote = true
 	s.ResponseWriter.WriteHeader(code)
 }
@@ -371,5 +388,8 @@ func (s *statusWriter) Write(b []byte) (int, error) {
 	return s.ResponseWriter.Write(b)
 }
 
-// Unwrap lets http.ResponseController reach the underlying writer.
+// Unwrap lets http.ResponseController reach the underlying writer
+// (Flush, Hijack, deadlines). A direct type assertion such as
+// w.(http.Flusher) inside an ErrorWriter does not see through the wrapper;
+// use http.NewResponseController(w) instead.
 func (s *statusWriter) Unwrap() http.ResponseWriter { return s.ResponseWriter }

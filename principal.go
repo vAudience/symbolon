@@ -76,8 +76,9 @@ type VerifyEvent struct {
 }
 
 // Observer receives verification outcomes. symbolon never logs; this is how
-// a host counts, alerts and audits. Implementations must be fast and safe
-// for concurrent use.
+// a host counts, alerts and audits. Implementations must be fast, safe for
+// concurrent use, and must not panic. OutcomeTouchFailed may arrive after
+// Verify returned, from another goroutine.
 type Observer interface {
 	ObserveVerify(ctx context.Context, e VerifyEvent)
 }

@@ -14,6 +14,7 @@ symbolon returns standard Go errors and never logs. Test them with `errors.Is` a
 | `ErrInvalidRequest`    | Issue, Revoke, RevokeAll, Rotate, List | A request field breaks a rule; wrapped in `*RequestError`.      |
 | `ErrInvalidConfig`     | `New`, `middleware.New`, `sqlstore.New`, `sqlstore.Migrate` | Unusable configuration; wrapped in `*ConfigError`. |
 | `ErrSchemaOutdated`    | `sqlstore.Store.Check`              | The database schema is older than this release. Run `sqlstore.Migrate`. |
+| `ErrKindNotConfigured` | Rotate                              | The token's kind is no longer in `Config.Kinds`, so it is not renewed. A configuration matter, not a caller error. |
 | `ErrDuplicateID`       | the store, to the Service           | An insert hit an existing id. Issue and Rotate retry, and callers never see it. |
 | `sqlstore.ErrSchemaNewer`    | `sqlstore.Migrate`            | A newer symbolon already migrated this database. It still serves; it is not migrated. |
 | `sqlstore.ErrReadOnlyHandle` | `sqlstore.Migrate`            | Migrate was given a SQLite `query_only` handle.                    |
@@ -26,7 +27,7 @@ symbolon returns standard Go errors and never logs. Test them with `errors.Is` a
   the change it rejected is rolled back. If the call's context has ended by then, the context's
   error is returned instead.
 - Rotate refuses with:
-  - `RequestError{Field: "Kind"}` when the token's kind is no longer configured;
+  - `ErrKindNotConfigured` when the token's kind is no longer configured;
   - `RequestError{Field: "Scopes"}` when none of its scopes is still granted;
   - `ErrUnavailable` when the stored scopes are corrupt, because that is a store problem and not
     a caller's mistake.
@@ -58,6 +59,9 @@ closer. The exact reason goes to `Config.Observer` as one of these outcomes:
 | `touch_failed`       | (sent after `ok`, which still stands) | the last-used write failed; the request proceeds             |
 
 - `Outcomes()` lists them all, so a host can pre-create a metric series per outcome.
+- `touch_failed` may arrive after Verify returned, from another goroutine. It is also reported when
+  64 last-used writes are already in flight and the write is skipped. An Observer must be fast and
+  safe for concurrent use, and must never panic.
 - `VerifyEvent.TokenID` is empty for `malformed`, `kind_refused` and `unknown`, because those ids
   are made up by the sender. It is set from `mismatch` on, once the store knows the id. It is one
   value per token, so use it in logs and audit, never as a metric label.
