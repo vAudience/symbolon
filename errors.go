@@ -37,6 +37,28 @@ var (
 	// ErrDuplicateID: a store refused an insert because the id exists.
 	// Issue retries with a fresh id; callers never see it.
 	ErrDuplicateID = errors.New("symbolon: duplicate token id")
+
+	// Device flow (RFC 8628). PollDevice returns these; each maps to the
+	// RFC error of the same name (docs/device.md).
+
+	// ErrAuthorizationPending: nobody has approved or denied the grant
+	// yet. Poll again after the interval.
+	ErrAuthorizationPending = errors.New("symbolon: authorization pending")
+	// ErrSlowDown: the device polled before its interval passed. The
+	// interval grew by DeviceSlowDownStep.
+	ErrSlowDown = errors.New("symbolon: slow down")
+	// ErrExpiredToken: the grant expired before it was exchanged. Start
+	// again.
+	ErrExpiredToken = errors.New("symbolon: device code expired")
+	// ErrAccessDenied: the user denied the grant.
+	ErrAccessDenied = errors.New("symbolon: access denied")
+	// ErrInvalidGrant: the device code is malformed, unknown, wrong, or
+	// was already exchanged. A replayed code gets this, never a second
+	// token.
+	ErrInvalidGrant = errors.New("symbolon: invalid device code")
+	// ErrTooManyPending: StartDevice found DeviceConfig.MaxPending pending
+	// grants. Retry later.
+	ErrTooManyPending = errors.New("symbolon: too many pending device grants")
 )
 
 // RequestError says which request field broke a rule. It wraps

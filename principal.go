@@ -92,6 +92,11 @@ const (
 	EventRevoked    EventType = "revoked"
 	EventRevokedAll EventType = "revoked_all"
 	EventRotated    EventType = "rotated"
+	// EventDeviceApproved and EventDeviceDenied report a decision on a
+	// device grant. The token itself is reported as EventIssued when the
+	// device exchanges the approved grant, with GrantID set.
+	EventDeviceApproved EventType = "device_approved"
+	EventDeviceDenied   EventType = "device_denied"
 )
 
 // Event is a token change. Config.OnEvent receives it inside the write
@@ -108,6 +113,13 @@ type Event struct {
 	ReplacedBy  string
 	// Count is the number of tokens EventRevokedAll revoked.
 	Count int64
+	// GrantID (dvc_…) is the device grant of a device event, and of the
+	// EventIssued that exchanged it.
+	GrantID string
+	// ClientID is the client of a device grant.
+	ClientID string
+	// Scopes are the scopes a device event approved, or the issued token's.
+	Scopes Scopes
 }
 
 // RevokeReason is why a token was revoked. The set is closed.

@@ -9,13 +9,19 @@ symbolon returns standard Go errors and never logs. Test them with `errors.Is` a
 |------------------------|-------------------------------------|--------------------------------------------------------------------|
 | `ErrInvalid`           | Verify                              | The token is not accepted. The reason goes to the Observer only.   |
 | `ErrUnavailable`       | Verify, every management call       | The store could not answer. Verify never authenticates on it.      |
-| `ErrNotFound`          | Revoke, Rotate                      | No such token in the caller's org (and subject, when given).       |
+| `ErrNotFound`          | Revoke, Rotate, LookupUserCode, ApproveDevice, DenyDevice | No such token in the caller's org (and subject, when given); for the device calls, no pending, unexpired grant with that user code. |
 | `ErrRevoked`           | Rotate                              | The token is already revoked or expired, or a concurrent Rotate won. |
-| `ErrInvalidRequest`    | Issue, Revoke, RevokeAll, Rotate, List | A request field breaks a rule; wrapped in `*RequestError`.      |
-| `ErrInvalidConfig`     | `New`, `middleware.New`, `sqlstore.New`, `sqlstore.Migrate` | Unusable configuration; wrapped in `*ConfigError`. |
+| `ErrInvalidRequest`    | Issue, Revoke, RevokeAll, Rotate, List, StartDevice, ApproveDevice, DenyDevice | A request field breaks a rule; wrapped in `*RequestError`. |
+| `ErrInvalidConfig`     | `New`, `middleware.New`, `sqlstore.New`, `sqlstore.Migrate`, the device calls | Unusable configuration; wrapped in `*ConfigError`. A device call without the device formats or a `DeviceStore` gets it. |
 | `ErrSchemaOutdated`    | `sqlstore.Store.Check`              | The database schema is older than this release. Run `sqlstore.Migrate`. |
 | `ErrKindNotConfigured` | Rotate                              | The token's kind is no longer in `Config.Kinds`, so it is not renewed. A configuration matter, not a caller error. |
-| `ErrDuplicateID`       | the store, to the Service           | An insert hit an existing id. Issue and Rotate retry, and callers never see it. |
+| `ErrDuplicateID`       | the store, to the Service           | An insert hit an existing id (or a pending user code). Issue, Rotate and StartDevice retry, and callers never see it. |
+| `ErrAuthorizationPending` | PollDevice                       | Nobody has decided yet. RFC 8628 `authorization_pending`.          |
+| `ErrSlowDown`          | PollDevice                          | Polled before the interval passed; the interval grew by 5 s. `slow_down`. |
+| `ErrExpiredToken`      | PollDevice                          | The grant, or the approved token expiry, passed before the exchange. `expired_token`. |
+| `ErrAccessDenied`      | PollDevice                          | The person denied the grant. `access_denied`.                      |
+| `ErrInvalidGrant`      | PollDevice                          | Malformed, unknown, wrong or already exchanged device code. `invalid_grant`. |
+| `ErrTooManyPending`    | StartDevice                         | `Device.MaxPending` grants are pending. Retry later.               |
 | `sqlstore.ErrSchemaNewer`    | `sqlstore.Migrate`            | A newer symbolon already migrated this database. It still serves; it is not migrated. |
 | `sqlstore.ErrReadOnlyHandle` | `sqlstore.Migrate`            | Migrate was given a SQLite `query_only` handle.                    |
 | `sqlstore.ErrNoBusyTimeout`  | `sqlstore.Migrate`            | The SQLite writer handle has no `busy_timeout` ([storage.md](storage.md)). |
@@ -32,6 +38,8 @@ symbolon returns standard Go errors and never logs. Test them with `errors.Is` a
   - `ErrUnavailable` when the stored scopes are corrupt, because that is a store problem and not
     a caller's mistake.
   The replacement always carries the prefix configured for the kind today.
+- The device flow's state machine and the order in which PollDevice checks are in
+  [device.md](device.md).
 - A failing entropy source (`Config.Rand`) is reported as `ErrUnavailable`.
 - RevokeAll reports `EventRevokedAll` even when it revoked nothing (`Count` 0). An offboarding
   attempt is worth an audit row either way.

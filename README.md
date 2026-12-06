@@ -1,11 +1,11 @@
 # symbolon
 
-Scoped access tokens for Go services. v0.1 provides personal access tokens that secret scanners
-recognise, `net/http` middleware, and PostgreSQL and SQLite storage. Later releases add a device
-flow and an OAuth 2.1 authorization server that meets the MCP authorization spec, behind **any**
-OIDC login.
+Scoped access tokens for Go services. symbolon provides personal access tokens that secret scanners
+recognise, the device authorization grant (RFC 8628) for pairing command-line tools and agents,
+`net/http` middleware, and PostgreSQL and SQLite storage. A later release adds an OAuth 2.1
+authorization server that meets the MCP authorization spec, behind **any** OIDC login.
 
-> Status: **v0.1.0, pre-release.** The API may change before v1. Scope: [`docs/SCOPE.md`](docs/SCOPE.md).
+> Status: **v0.2.0, pre-release.** The API may change before v1. Scope: [`docs/SCOPE.md`](docs/SCOPE.md).
 
 ## Why
 
@@ -46,6 +46,10 @@ concurrent rotations exactly one wins) and `List` (keyset paging). Rotate sets a
 capped by `MaxLifetime`. Whether token holders may rotate their own tokens is the host's decision,
 because repeated rotation renews a token indefinitely.
 
+The device flow (`StartDevice`, `LookupUserCode`, `ApproveDevice`, `DenyDevice`, `PollDevice`,
+`PurgeDeviceGrants`) lets a person approve a device on another screen; the device then receives a
+`KindAgent` token, minted once at its first poll after approval. See [docs/device.md](docs/device.md).
+
 **Rate-limit by client address before `Authenticate`.** Every well-formed token costs one store
 read, whether it exists or not.
 
@@ -57,11 +61,13 @@ read, whether it exists or not.
 | `Kinds`                 | the prefix per token kind, e.g. `askur_pat`. Required; no prefix may extend another.                    |
 | `Scopes`                | the closed set of `resource:action` scopes tokens may carry. Required.                                   |
 | `MaxLifetime`           | the longest expiry Issue and Rotate accept. Required: every token expires.                               |
+| `KindLifetimes`         | per-kind overrides of `MaxLifetime`, e.g. a longer bound for device-paired agent tokens.                |
+| `Device`                | the device flow: code lifetime (10 min), poll interval (5 s), pending cap (1000). [device.md](docs/device.md) |
 | `LastUsedInterval`      | how often last-used is written for a busy token. Default 1 minute.                                       |
 | `RecordIP`              | stores the client address with last-used. Off by default, because an address is personal data.          |
 | `ValidateOwner`         | accepts org, subject and actor ids. The default accepts a lowercase UUID v4 or a prefixed NanoID.       |
 | `CheckSubject`          | called on every successful Verify; refuse principals whose user left the org.                            |
-| `OnEvent`               | called inside the write transaction of Issue, Revoke, RevokeAll and Rotate with its `Executor`. Write your audit row here; an error rolls the change back. |
+| `OnEvent`               | called inside the write transaction of Issue, Revoke, RevokeAll, Rotate and the device decisions and exchange, with its `Executor`. Write your audit row here; an error rolls the change back. |
 | `Observer`              | receives every Verify outcome. symbolon never logs.                                                      |
 | `Clock`                 | the time source; default `time.Now`.                                                                     |
 | `Rand`                  | the entropy source; default `crypto/rand`. For tests only; never set it in production.                  |
@@ -70,6 +76,7 @@ read, whether it exists or not.
 
 - [Token format](docs/tokens.md): the spec, the scanner regex, the checksum, hashing and the
   verification order.
+- [Device authorization grant](docs/device.md): the flow, codes, polling and events.
 - [Errors and outcomes](docs/errors.md)
 - [Middleware](docs/middleware.md): the response table and header rules.
 - [Storage](docs/storage.md): the schema, `Migrate` and the SQLite handles.

@@ -20,7 +20,7 @@ import (
 
 // SchemaVersionLatest is the schema version this release creates. A guard
 // test keeps it equal to the highest migration in both trees.
-const SchemaVersionLatest = 1
+const SchemaVersionLatest = 2
 
 // MigrateLockKey is the PostgreSQL advisory lock Migrate holds for the
 // length of its transaction: the ASCII bytes of "symbolon". It differs from

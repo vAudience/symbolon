@@ -92,7 +92,8 @@ func TestIssue_RefusesBadRequests(t *testing.T) {
 		field string
 		mod   func(*symbolon.IssueRequest)
 	}{
-		"unconfigured kind":  {"Kind", func(r *symbolon.IssueRequest) { r.Kind = symbolon.KindDevice }},
+		"unconfigured kind":  {"Kind", func(r *symbolon.IssueRequest) { r.Kind = symbolon.KindAccess }},
+		"device kind":        {"Kind", func(r *symbolon.IssueRequest) { r.Kind = symbolon.KindDevice }},
 		"unknown kind":       {"Kind", func(r *symbolon.IssueRequest) { r.Kind = "session" }},
 		"bad org":            {"OrgID", func(r *symbolon.IssueRequest) { r.OrgID = "ACME" }},
 		"bad subject type":   {"SubjectType", func(r *symbolon.IssueRequest) { r.SubjectType = "User" }},

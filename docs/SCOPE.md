@@ -1,7 +1,7 @@
 # symbolon — scope
 
-Status per goal: **delivered** in v0.1.0, or planned. The device flow comes next, then the
-authorization server.
+Status per goal: **delivered** (with the release), or planned. The device flow arrived in v0.2.0;
+the authorization server comes next.
 
 ## Goals
 
@@ -20,7 +20,8 @@ authorization server.
    - RFC 9728 protected resource metadata, RFC 8414 authorization server metadata
    - Authorization code + PKCE (S256 only), RFC 8707 resource indicators (audience-bound tokens)
    - Client ID Metadata Documents (MCP 2025-11-25+); optional RFC 7591 dynamic client registration
-   - Device authorization grant (RFC 8628) for CLIs, agent pairing and native apps
+   - Device authorization grant (RFC 8628) for CLIs, agent pairing and native apps: **delivered** in v0.2.0
+     ([device.md](device.md)); the host serves the endpoints
    - Refresh token rotation with reuse detection; RFC 7662 introspection; RFC 7009 revocation
    - The user signs in through the host service's OIDC login; symbolon only asks the host "who is this user"
 3. **Middleware**: `net/http` middleware that verifies a bearer token, enforces scopes and puts the principal in the

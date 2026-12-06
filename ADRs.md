@@ -105,3 +105,35 @@ reader pool.
 - Hosts map the sentinels to their own error codes.
 - Metrics and audit stay the host's.
 - A careless host that echoes errors still leaks nothing useful.
+
+## ADR-006 — Device grant: the code is the grant, the token is minted at the exchange (2026-12-06)
+
+**Context.**
+- CLIs and agents need tokens a person approved on another screen (RFC 8628).
+- The grant must survive restarts and run on several instances, so it is stored.
+- A stored, already minted token waiting for pickup would be a plaintext secret in the database.
+
+**Decision.**
+- **The device code uses the token format** under the `device` kind. Its id is the grant id, its
+  secret is hashed like any token, and parsing, checksum and constant-time comparison are reused.
+  - Device codes live in their own table, so `Verify` can never accept one.
+  - `Issue` refuses the kind.
+- **The user code** is 8 letters from a 20-letter alphabet without vowels, stored as a
+  domain-separated hash. A partial unique index keeps it unique among pending grants, and a
+  collision makes StartDevice draw again.
+- **Every transition is a guarded UPDATE:**
+  - approve and deny: pending and unexpired
+  - poll: interval and last poll
+  - exchange: approved and unexpired
+  Concurrency has exactly one outcome on both dialects.
+- **The exchange mints the token inside the poll's transaction.** The approval stores the
+  subject, the scopes, the name and the token expiry, never a secret.
+- **The issued token is the `agent` kind**, bounded by `KindLifetimes[agent]`.
+- **Hosts own** the HTTP endpoints, the login, the approval page and rate limits.
+
+**Consequence.**
+- No plaintext token is ever at rest.
+- A replayed device code is `invalid_grant`.
+- The store contract grows by `DeviceStore`/`DeviceStoreTx`. Before v1 that is allowed, and a
+  store without them makes the device calls fail with `ErrInvalidConfig` instead of
+  compile-breaking hosts that do not use the flow.

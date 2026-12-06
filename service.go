@@ -58,6 +58,9 @@ const (
 	cfgScopes           = "Scopes"
 	cfgMaxLifetime      = "MaxLifetime"
 	cfgLastUsedInterval = "LastUsedInterval"
+	cfgKindLifetimes    = "KindLifetimes"
+	cfgDevice           = "Device"
+	cfgDeviceStore      = "Store.Device"
 )
 
 // Config configures a Service.
@@ -72,6 +75,13 @@ type Config struct {
 	Scopes []Scope
 	// MaxLifetime bounds ExpiresAt - now at Issue and Rotate. Required.
 	MaxLifetime time.Duration
+	// KindLifetimes overrides MaxLifetime for the kinds it lists, so a
+	// device-paired agent token can live longer (or shorter) than a PAT.
+	KindLifetimes map[Kind]time.Duration
+	// Device configures the device authorization grant (RFC 8628). The
+	// flow needs a Store that implements DeviceStore and formats for
+	// KindDevice (the device code) and KindAgent (the issued token).
+	Device DeviceConfig
 	// LastUsedInterval is the minimum time between last-used writes for one
 	// token. Zero means DefaultLastUsedInterval.
 	LastUsedInterval time.Duration
@@ -133,6 +143,14 @@ func New(cfg Config) (*Service, error) {
 	}
 	if cfg.MaxLifetime <= 0 {
 		return nil, invalidConfig(cfgMaxLifetime)
+	}
+	for k, d := range cfg.KindLifetimes {
+		if !knownKinds[k] || d <= 0 {
+			return nil, invalidConfig(cfgKindLifetimes)
+		}
+	}
+	if err := cfg.Device.normalise(); err != nil {
+		return nil, err
 	}
 	if cfg.LastUsedInterval < 0 {
 		return nil, invalidConfig(cfgLastUsedInterval)
@@ -380,7 +398,9 @@ type Issued struct {
 // Issue creates a token.
 func (s *Service) Issue(ctx context.Context, req IssueRequest) (Issued, error) {
 	prefix, ok := s.formats.prefixOf(req.Kind)
-	if !ok {
+	// A device code is minted by StartDevice only: issued as a token it
+	// would be a device code with no grant behind it.
+	if !ok || req.Kind == KindDevice {
 		return Issued{}, invalidField(fieldKind)
 	}
 	now := s.now()
@@ -435,7 +455,7 @@ func (s *Service) writeErr(ctx context.Context, err error) error {
 	case err == nil:
 		return nil
 	case errors.Is(err, ErrInvalidRequest), errors.Is(err, ErrNotFound), errors.Is(err, ErrRevoked),
-		errors.Is(err, ErrKindNotConfigured):
+		errors.Is(err, ErrKindNotConfigured), errors.Is(err, ErrTooManyPending), errors.Is(err, ErrInvalidConfig):
 		return err
 	case ctx.Err() != nil:
 		return ctx.Err()
@@ -496,7 +516,7 @@ func (s *Service) checkIssue(req IssueRequest, now time.Time) (Scopes, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := s.checkExpiry(req.ExpiresAt, now); err != nil {
+	if err := s.checkExpiry(req.Kind, req.ExpiresAt, now); err != nil {
 		return nil, err
 	}
 	if req.ClientID != "" && !validText(req.ClientID, 1, MaxClientIDLen) {
@@ -524,12 +544,20 @@ func (s *Service) checkScopes(in []Scope) (Scopes, error) {
 	return scopes, nil
 }
 
-func (s *Service) checkExpiry(exp, now time.Time) error {
+// checkExpiry bounds a token's expiry by its kind's lifetime.
+func (s *Service) checkExpiry(k Kind, exp, now time.Time) error {
 	exp = exp.UTC().Truncate(timePrecision)
-	if !exp.After(now) || exp.Sub(now) > s.cfg.MaxLifetime {
+	if !exp.After(now) || exp.Sub(now) > s.maxLifetime(k) {
 		return invalidField(fieldExpiresAt)
 	}
 	return nil
+}
+
+func (s *Service) maxLifetime(k Kind) time.Duration {
+	if d, ok := s.cfg.KindLifetimes[k]; ok {
+		return d
+	}
+	return s.cfg.MaxLifetime
 }
 
 func tokenOf(r Record) Token {
@@ -679,8 +707,10 @@ func (s *Service) Rotate(ctx context.Context, req RotateRequest) (Issued, error)
 		return Issued{}, ErrNotFound
 	}
 	now := s.now()
-	if err := s.checkExpiry(req.ExpiresAt, now); err != nil {
-		return Issued{}, err
+	// The kind's own bound is checked once the token is read; an expiry
+	// in the past is refused before any storage work.
+	if !req.ExpiresAt.UTC().Truncate(timePrecision).After(now) {
+		return Issued{}, invalidField(fieldExpiresAt)
 	}
 	return s.rotate(ctx, req, oldID, now)
 }
@@ -699,6 +729,9 @@ func (s *Service) rotate(ctx context.Context, req RotateRequest, oldID string, n
 			}
 			if old.RevokedAt != nil || !now.Before(old.ExpiresAt) {
 				return ErrRevoked
+			}
+			if err := s.checkExpiry(old.Kind, req.ExpiresAt, now); err != nil {
+				return err
 			}
 			// The replacement carries the prefix configured for the kind
 			// today: a renamed prefix must not mint a token Verify can no

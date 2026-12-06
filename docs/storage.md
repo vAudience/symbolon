@@ -38,6 +38,14 @@ Migration 1 creates:
 - `symbolon_tokens_org_created`: the `(org_id, created_at, id)` index behind `List`.
 - `symbolon_schema_version`: one row per applied version.
 
+Migration 2 creates `symbolon_device_grants` ([device.md](device.md)):
+
+- one row per device grant, with hashes of the device code and the user code, never either code
+- `symbolon_device_grants_user_code`, a partial unique index that allows at most one *pending*
+  grant per user code
+- `symbolon_device_grants_expires`, behind `PurgeDeviceGrants`
+- like `kind`, `status` has no `CHECK` constraint
+
 The table already has every column the device flow and the OAuth authorization server will need:
 `client_id`, `resource`, `family_id`, `created_by`. They are nullable, so later releases only add
 and never rebuild. `kind` has no `CHECK` constraint: the library validates it, and SQLite can't

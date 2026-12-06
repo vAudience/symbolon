@@ -4,6 +4,38 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-06 - Device authorization grant
+
+### Added
+- **Device authorization grant (RFC 8628)** ([docs/device.md](docs/device.md)):
+  - `StartDevice`: a device code in the token format (the `device` kind), and an 8-letter user
+    code without vowels (`XXXX-XXXX`), redrawn when it collides with a pending one
+  - `LookupUserCode`
+  - `ApproveDevice` and `DenyDevice`: guarded, one winner; approved scopes are a subset of
+    those requested
+  - `PollDevice`: `authorization_pending`, `slow_down` (+5 s, capped at 60 s), `expired_token`,
+    `access_denied` and `invalid_grant`. It mints the `agent` token once, at the first poll after
+    approval, so no secret is ever stored for pickup.
+  - `PurgeDeviceGrants`
+  - `NormaliseUserCode`
+  - a global pending cap (`ErrTooManyPending`)
+- `Config.KindLifetimes`: a per-kind maximum lifetime, applied by Issue, Rotate and approvals.
+- `Config.Device`: code lifetime, poll interval and pending cap.
+- Events `EventDeviceApproved` and `EventDeviceDenied`. `Event` gains `GrantID`, `ClientID` and
+  `Scopes`; the token from an exchange is reported as `EventIssued` with `GrantID`.
+- `DeviceStore`/`DeviceStoreTx` contract and its sqlstore implementation. Migration 2 adds
+  `symbolon_device_grants`.
+- Conformance tests for the device flow on both dialects:
+  - concurrent decisions and concurrent polls
+  - `OnEvent` atomicity
+  - purge
+- `FuzzUserCode`.
+
+### Changed
+- `Issue` refuses the `device` kind; device codes come from `StartDevice` only.
+- `Rotate` checks the replacement's expiry against the token kind's lifetime, after reading the
+  token. A past expiry is still refused before any lookup.
+
 ## [0.1.0] - 2026-12-06 - Personal access tokens
 
 ### Added
