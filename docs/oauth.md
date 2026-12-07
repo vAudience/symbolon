@@ -47,12 +47,15 @@ one resource and a scope set. Its access and refresh tokens carry its id.
 - **Rows per grant.** Each refresh adds an access and a refresh row. The refresh prunes its grant's
   access tokens that expired unrevoked. Rotated refresh tokens stay until `PurgeOAuth` deletes the
   grant, so presenting any of them is detected as a reuse for the grant's whole life, however long
-  ago it rotated. A grant rotates at most `OAuth.MaxRefreshesPerFamily` times (default 10 000, at
-  most `MaxRefreshesPerFamilyLimit` = 1 000 000; one rotation an hour outlasts the default grant
-  lifetime). The rotation past it is `ErrInvalidGrant`, writes nothing and leaves the last pair
-  working until it expires; the client then asks the subject again. A grant therefore holds at
-  most about one refresh row per rotation plus the live access tokens. `Grant.RefreshCount` shows
-  the count. Rate-limit the token endpoint per client as well.
+  ago it rotated. A grant rotates at most `OAuth.MaxRefreshesPerFamily` times (default 3 000, at
+  most `MaxRefreshesPerFamilyLimit` = 1 000 000; one rotation an hour, the default access lifetime,
+  needs 2 160 over the default 90-day grant). The rotation past it is `ErrInvalidGrant` and writes
+  nothing: the last access token works until it expires, the last refresh token rotates no more,
+  and the client asks the subject again. Presenting an earlier refresh token still ends the grant.
+  A grant therefore holds at most one refresh row per rotation plus its live access tokens, and a
+  subject at most `MaxFamiliesPerSubject` × `MaxRefreshesPerFamily` refresh rows (60 000 with the
+  defaults, for up to the grant lifetime). `Grant.RefreshCount` shows the count. Rate-limit the
+  token endpoint per client: that keeps a misbehaving client far below the bound.
 - `Rotate` refuses grant tokens (`RequestError{Field: "Kind"}`): they renew through
   `RefreshTokens`.
 
@@ -87,7 +90,7 @@ never the code, and the id of the grant the exchange will create.
 
 symbolon does not cap the number of pending codes: each one needs the subject's consent, which
 the host authenticates, so the host's rate limit on its consent endpoint is the bound. `RevokeAll`
-invalidates a subject's unconsumed codes.
+invalidates a subject's unconsumed codes (live ones, and those that expired in the last 30 s).
 
 ### ExchangeAuthCode
 
@@ -171,7 +174,13 @@ Only an outage is an error.
   - at most `limit` codes that expired before it and are unconsumed, or whose grant no longer
     exists.
 
-  A rotated refresh token's row therefore lives exactly as long as its grant could, and a consumed
+  Whatever `before` says, nothing younger than `PurgeMinAge` (1 min) past its expiry is deleted.
+  Revocations touch only grants that have not expired and codes that expired at most 30 s ago,
+  so a purge and a revocation never lock the same row and cannot deadlock, even when their
+  clocks were read a moment apart. `RevokeAll` invalidates those just-expired codes so that an
+  exchange whose clock trails its own still finds its code consumed.
+
+  A rotated refresh token's row therefore lives as long as its grant could, and a consumed
   code exactly as long as its grant, so both reuse and a late code replay stay detectable. A
   revoked grant that has not expired is kept for the same reason. `limit` is 1 to
   `MaxPurgeBatch` (10 000); a host repeats while a batch comes back full. Pass the current time (or
@@ -180,9 +189,10 @@ Only an outage is an error.
 
 ### Time
 
-Each write reads the clock (`Config.Now`) inside its transaction, after it holds its first lock:
-a call that waited on a lock judges expiry at the moment it acts, not when it started. Run every
-instance of a host from one well-synchronised clock (NTP). Expiry comparisons are exact; a host
+Each write reads the clock (`Config.Now`) once its transaction has begun, so time spent waiting for
+a connection (SQLite has one writer) or on an earlier attempt does not count. A statement that then
+waits on a row lock still judges expiry by that reading; the margins below absorb the difference.
+Run every instance of a host from one well-synchronised clock (NTP). Expiry comparisons are exact; a host
 whose instances disagree by seconds sees a token expire seconds early or late on some of them,
 and the refresh reuse leeway shifts by the same amount.
 

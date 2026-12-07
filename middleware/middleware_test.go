@@ -212,10 +212,16 @@ func TestNew_ValidatesOptions(t *testing.T) {
 		"crlf metadata":      {Verifier: e.kit.Service, Realm: realm, ResourceMetadata: "https://x/\r\nSet-Cookie: a=b"},
 		"userinfo metadata":  {Verifier: e.kit.Service, Realm: realm, ResourceMetadata: "https://u:p@x/m"},
 		"fragment metadata":  {Verifier: e.kit.Service, Realm: realm, ResourceMetadata: "https://x/m#f"},
+		"http lookalike":     {Verifier: e.kit.Service, Realm: realm, ResourceMetadata: "http://127.0.0.1.example.com/m"},
+		"http localhost sub": {Verifier: e.kit.Service, Realm: realm, ResourceMetadata: "http://localhost.example.com/m"},
 	}
 	for name, o := range bad {
 		_, err := middleware.New(o)
 		require.ErrorIs(t, err, symbolon.ErrInvalidConfig, name)
+	}
+	for _, ok := range []string{"http://localhost:8080/.well-known/oauth-protected-resource/mcp", "http://127.0.0.1/m", "http://[::1]:9/m"} {
+		_, err := middleware.New(middleware.Options{Verifier: e.kit.Service, Realm: realm, ResourceMetadata: ok})
+		require.NoError(t, err, ok)
 	}
 }
 

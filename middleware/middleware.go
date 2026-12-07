@@ -60,6 +60,7 @@ const (
 	schemeBearer          = "Bearer"
 	queryAccessToken      = "access_token"
 	schemeHTTPS           = "https"
+	schemeHTTP            = "http"
 )
 
 // Option field names in symbolon.ConfigError.
@@ -96,7 +97,8 @@ type Options struct {
 	Realm string
 	// ResourceMetadata is the RFC 9728 protected resource metadata URL,
 	// added to 401 and 403 challenges when set. It must be an absolute
-	// https URL without '"', '\' or control characters.
+	// https URL (http only on 127.0.0.1, [::1] or localhost) without '"',
+	// '\' or control characters.
 	ResourceMetadata string
 	// AcceptKinds is passed to Verify; empty means personal access tokens
 	// only. A refresh token is never a bearer token: leave it out.
@@ -158,8 +160,16 @@ func validMetadataURL(s string) bool {
 		return false
 	}
 	u, err := url.Parse(s)
-	return err == nil && u.Scheme == schemeHTTPS && u.Host != "" && u.Fragment == "" && u.User == nil
+	if err != nil || u.Host == "" || u.Fragment != "" || u.User != nil {
+		return false
+	}
+	// http only on a loopback host: a server developed or tested on its
+	// own machine (RFC 8252 §7.3's hosts), never across a network.
+	return u.Scheme == schemeHTTPS || (u.Scheme == schemeHTTP && loopbackHosts[u.Hostname()])
 }
+
+// loopbackHosts are the host names an http metadata URL may use.
+var loopbackHosts = map[string]bool{"127.0.0.1": true, "::1": true, "localhost": true}
 
 var errRequireScopes = errors.New("middleware: RequireScopes needs at least one valid scope")
 

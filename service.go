@@ -744,7 +744,7 @@ func (s *Service) RevokeAll(ctx context.Context, req RevokeAllRequest) (int64, e
 		// the families are read), then the grants (a refresh holding its
 		// family finishes before the tokens are read), then every token.
 		if otx, ok := tx.(OAuthStoreTx); ok {
-			if _, err := otx.InvalidateAuthCodes(ctx, req.OrgID, req.SubjectID, now); err != nil {
+			if _, err := otx.InvalidateAuthCodes(ctx, req.OrgID, req.SubjectID, now, now.Add(-codeInvalidateSlack)); err != nil {
 				return err
 			}
 			if _, err := otx.RevokeFamilies(ctx, req.OrgID, req.SubjectID, now, req.Reason); err != nil {

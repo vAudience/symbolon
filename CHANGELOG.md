@@ -26,10 +26,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - a refresh narrows only the access token (RFC 6749 §6), writes nothing when refused, and
     prunes its grant's expired access rows; rotated refresh rows stay until the grant is purged,
     so a reuse is detected for the grant's whole life
-  - a cap on rotations per grant (`OAuth.MaxRefreshesPerFamily`, default 10 000) that bounds a
+  - a cap on rotations per grant (`OAuth.MaxRefreshesPerFamily`, default 3 000) that bounds a
     grant's rows; `Grant.RefreshCount`
-  - every write reads the clock inside its transaction; `RevokeAll` also invalidates expired,
-    unconsumed codes
+  - every write reads the clock once its transaction has begun; `RevokeAll` also invalidates
+    codes that expired in the last 30 s, and `PurgeOAuth` deletes nothing younger than
+    `PurgeMinAge` (1 min) past its expiry, so purge and revocations never lock the same rows
+- `middleware.Options.ResourceMetadata` accepts an `http` URL on a loopback host (local development
+  and tests); any other host still needs `https`.
 - `VerifyRequest.Audience` and `middleware.Options.Audience`: a resource-bound token verifies only
   where its audience is named exactly, and a named audience accepts only tokens bound to it
   (`OutcomeAudienceRefused`).

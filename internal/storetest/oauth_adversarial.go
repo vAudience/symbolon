@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -37,6 +38,7 @@ func runOAuthAdversarial(t *testing.T, open func(t *testing.T) Harness) {
 	t.Run("OAuthRefreshPrunesDeadRows", func(t *testing.T) { testOAuthPrune(t, open(t)) })
 	t.Run("OAuthExpiredGrantIsLeftToThePurge", func(t *testing.T) { testOAuthExpiredGrantRevoke(t, open(t)) })
 	t.Run("OAuthRotationCap", func(t *testing.T) { testOAuthRotationCap(t, open(t)) })
+	t.Run("OAuthHostRevokeActor", func(t *testing.T) { testOAuthHostRevokeActor(t, open(t)) })
 	t.Run("OAuthDefaultLifetimes", func(t *testing.T) { testOAuthDefaultLifetimes(t, open(t)) })
 }
 
@@ -419,8 +421,11 @@ func testOAuthExchangeRacesOffboarding(t *testing.T, h Harness) {
 }
 
 // testOAuthPurgeRacesRevocation: the purge and the revocations share no
-// row (revocations skip expired grants and codes), so running them on
-// expired grants at once never deadlocks.
+// row (revocations skip expired grants and codes past
+// codeInvalidateSlack; the purge waits PurgeMinAge), so running them at
+// once never deadlocks. Each round holds several codes per subject at
+// every age: long expired (the purge's), just expired (RevokeAll's) and
+// live, plus expired grants.
 func testOAuthPurgeRacesRevocation(t *testing.T, h Harness) {
 	k := OAuthKit(t, h, func(c *symbolon.Config) { c.OAuth.FamilyLifetime = time.Hour })
 	ctx, cancel := context.WithTimeout(context.Background(), raceDeadline)
@@ -430,8 +435,17 @@ func testOAuthPurgeRacesRevocation(t *testing.T, h Harness) {
 		for range 4 {
 			pairs = append(pairs, k.exchange(t))
 		}
-		k.IssueCode(t, nil) // an unconsumed code that expires too
+		for range 4 {
+			k.IssueCode(t, nil) // long expired by the race
+		}
 		k.Clock.Advance(2 * time.Hour)
+		for range 4 {
+			k.IssueCode(t, nil) // expired a few seconds before the race
+		}
+		k.Clock.Advance(symbolon.DefaultAuthCodeLifetime + 10*time.Second)
+		for range 4 {
+			k.IssueCode(t, nil) // live
+		}
 		var wg sync.WaitGroup
 		// A revocation that finds its grant already purged is ErrNotFound:
 		// a fine outcome; anything else (a deadlock is ErrUnavailable) not.
@@ -502,22 +516,61 @@ var accessOnly = symbolon.VerifyRequest{AcceptKinds: []symbolon.Kind{symbolon.Ki
 // testOAuthRotationCap: a grant rotates at most MaxRefreshesPerFamily
 // times; the refusal writes nothing and leaves the last pair working.
 func testOAuthRotationCap(t *testing.T, h Harness) {
-	k := OAuthKit(t, h, func(c *symbolon.Config) { c.OAuth.MaxRefreshesPerFamily = 2 })
+	var events atomic.Int64
+	k := OAuthKit(t, h, func(c *symbolon.Config) {
+		c.OAuth.MaxRefreshesPerFamily = 2
+		c.OnEvent = func(context.Context, symbolon.Executor, symbolon.Event) error { events.Add(1); return nil }
+	})
 	ctx := context.Background()
-	pair := k.exchange(t)
+	first := k.exchange(t)
+	pair := first
 	for range 2 {
 		next, err := k.refresh(pair.Refresh.Secret.Reveal())
 		require.NoError(t, err)
 		pair = next
 	}
-	_, err := k.refresh(pair.Refresh.Secret.Reveal())
-	require.ErrorIs(t, err, symbolon.ErrInvalidGrant, "the third rotation is refused")
-	_, err = k.Service.Verify(ctx, pair.Access.Secret.Reveal(), accessOnly)
-	require.NoError(t, err, "a refused rotation does not end the grant")
 	grants, err := k.Service.ListGrants(ctx, OrgA, UserA)
 	require.NoError(t, err)
 	require.Len(t, grants, 1)
+	lastRefresh := *grants[0].LastRefreshedAt
+	before := events.Load()
+
+	k.Clock.Advance(time.Minute)
+	_, err = k.refresh(pair.Refresh.Secret.Reveal())
+	require.ErrorIs(t, err, symbolon.ErrInvalidGrant, "the third rotation is refused")
+	assert.Equal(t, before, events.Load(), "a refused rotation emits nothing")
+	_, err = k.Service.Verify(ctx, pair.Access.Secret.Reveal(), accessOnly)
+	require.NoError(t, err, "a refused rotation does not end the grant")
+	got, err := k.Store.Get(ctx, bareID(pair.Refresh.Token.ID))
+	require.NoError(t, err)
+	assert.Nil(t, got.RevokedAt, "the refused refresh token was not retired")
+	grants, err = k.Service.ListGrants(ctx, OrgA, UserA)
+	require.NoError(t, err)
+	require.Len(t, grants, 1)
 	assert.Equal(t, 2, grants[0].RefreshCount)
+	assert.Equal(t, lastRefresh, *grants[0].LastRefreshedAt, "a refused rotation writes nothing")
+
+	// A reuse is still a reuse at the cap: it ends the grant.
+	_, err = k.refresh(first.Refresh.Secret.Reveal())
+	require.ErrorIs(t, err, symbolon.ErrInvalidGrant)
+	_, err = k.Service.Verify(ctx, pair.Access.Secret.Reveal(), accessOnly)
+	require.ErrorIs(t, err, symbolon.ErrInvalid, "reuse at the cap revokes the grant")
+}
+
+// testOAuthHostRevokeActor: a host Revoke of a grant token without an
+// Actor reports the request's subject as the actor.
+func testOAuthHostRevokeActor(t *testing.T, h Harness) {
+	k, events := recordingKit(t, h)
+	ctx := context.Background()
+	pair := k.exchange(t)
+	require.NoError(t, k.Service.Revoke(ctx, symbolon.RevokeRequest{OrgID: OrgA, SubjectID: UserA, TokenID: pair.Refresh.Token.ID, Reason: symbolon.ReasonUser}))
+	var fam symbolon.Event
+	for _, e := range *events {
+		if e.Type == symbolon.EventFamilyRevoked {
+			fam = e
+		}
+	}
+	assert.Equal(t, UserA, fam.Actor)
 }
 
 func testOAuthExpiredGrantRevoke(t *testing.T, h Harness) {
@@ -526,9 +579,13 @@ func testOAuthExpiredGrantRevoke(t *testing.T, h Harness) {
 	pair := k.exchange(t)
 	k.Clock.Advance(symbolon.DefaultFamilyLifetime)
 	before := len(*events)
+	n0, err := k.Service.PurgeOAuth(ctx, k.Clock.Now().Add(time.Hour), 10)
+	require.NoError(t, err)
+	assert.Zero(t, n0.Grants, "a grant expired less than PurgeMinAge ago is kept, whatever before says")
 	require.NoError(t, k.Service.RevokeGrant(ctx, symbolon.RevokeGrantRequest{OrgID: OrgA, SubjectID: UserA, GrantID: pair.GrantID, Reason: symbolon.ReasonUser}))
 	assert.Len(t, *events, before, "an expired grant is not revoked again: it ended, and the purge owns it")
-	n, err := k.Service.PurgeOAuth(ctx, k.Clock.Now().Add(time.Second), 10)
+	k.Clock.Advance(symbolon.PurgeMinAge + time.Second) // the purge deletes what expired strictly before
+	n, err := k.Service.PurgeOAuth(ctx, k.Clock.Now(), 10)
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), n.Grants)
 }

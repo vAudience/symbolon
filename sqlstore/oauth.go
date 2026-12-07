@@ -70,7 +70,7 @@ WHERE family_id = $3 AND revoked_at IS NULL`
 WHERE org_id = $3 AND revoked_at IS NULL AND expires_at > $1 AND (CAST($4 AS TEXT) = '' OR subject_id = $4)`
 
 	sqlInvalidateAuthCodes = `UPDATE symbolon_auth_codes SET consumed_at = $1
-WHERE org_id = $2 AND consumed_at IS NULL AND (CAST($3 AS TEXT) = '' OR subject_id = $3)`
+WHERE org_id = $2 AND consumed_at IS NULL AND expires_at > $4 AND (CAST($3 AS TEXT) = '' OR subject_id = $3)`
 
 	// sqlPruneFamilyTokens drops a family's access tokens that expired
 	// unrevoked: they can do nothing and record nothing. Rotated refresh
@@ -276,8 +276,8 @@ func (t storeTx) PruneFamilyTokens(ctx context.Context, familyID string, at time
 	return affected(t.ex.ExecContext(ctx, sqlPruneFamilyTokens, familyID, dbTime(at), string(symbolon.KindAccess)))
 }
 
-func (t storeTx) InvalidateAuthCodes(ctx context.Context, orgID, subjectID string, at time.Time) (int64, error) {
-	return affected(t.ex.ExecContext(ctx, sqlInvalidateAuthCodes, dbTime(at), orgID, subjectID))
+func (t storeTx) InvalidateAuthCodes(ctx context.Context, orgID, subjectID string, at, expiredAfter time.Time) (int64, error) {
+	return affected(t.ex.ExecContext(ctx, sqlInvalidateAuthCodes, dbTime(at), orgID, subjectID, dbTime(expiredAfter)))
 }
 
 func (t storeTx) RevokeFamilies(ctx context.Context, orgID, subjectID string, at time.Time, reason symbolon.RevokeReason) (int64, error) {

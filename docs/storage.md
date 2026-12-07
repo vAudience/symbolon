@@ -62,10 +62,9 @@ exchange consumes its code before it inserts the grant, a refresh touches its fa
 `UPDATE` that refuses a revoked or expired grant) before it inserts or retires tokens, a grant
 revocation marks the family before its tokens, and `RevokeAll` invalidates codes, then marks
 families, then revokes tokens. Revocations skip expired families and (in `RevokeAll`) expired
-tokens; `PurgeOAuth` deletes only expired ones, family row before its tokens, codes last, so the
-two never wait on each other. `RevokeAll` does lock expired unconsumed codes (so none can start a
-grant after the offboarding); the purge takes codes last, after rows a revocation never touches,
-so it may wait on `RevokeAll` but never the reverse.
+tokens and codes that expired more than 30 s ago; `PurgeOAuth` deletes only rows at least
+`PurgeMinAge` (1 min) past their expiry, family row before its tokens, codes last. The two
+therefore never lock the same row and never wait on each other.
 `symbolon_auth_codes_subject`, a partial index on unconsumed codes, keeps `RevokeAll`'s code step
 off a full scan. On PostgreSQL this order is what keeps a refresh racing a
 revocation from deadlocking, and what guarantees no token minted by that refresh outlives it.

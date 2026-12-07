@@ -43,10 +43,13 @@ const (
 	MaxFamiliesPerSubjectLimit   = 200
 	// DefaultMaxRefreshesPerFamily bounds how often one grant's refresh
 	// token rotates. Rotated refresh rows are kept until the grant is
-	// purged (reuse detection), so this bounds a grant's rows; at one
-	// refresh an hour it outlasts the default grant lifetime.
+	// purged (reuse detection), so this bounds a grant's rows: at most
+	// MaxFamiliesPerSubject × MaxRefreshesPerFamily refresh rows per
+	// subject. One refresh an hour (the default access lifetime) needs
+	// 2160 over the default 90-day grant; a client refreshing faster runs
+	// out sooner and asks the subject again.
 	// MaxRefreshesPerFamilyLimit bounds the setting.
-	DefaultMaxRefreshesPerFamily = 10000
+	DefaultMaxRefreshesPerFamily = 3000
 	MaxRefreshesPerFamilyLimit   = 1000000
 	// AuthCodeIDPrefix is how a code id is shown (cod_…), FamilyIDPrefix
 	// how a grant is (fam_…).
@@ -72,6 +75,16 @@ const (
 	maxListGrants = MaxFamiliesPerSubjectLimit
 	// MaxPurgeBatch bounds PurgeOAuth's limit.
 	MaxPurgeBatch = 10000
+	// PurgeMinAge is how long past its expiry a grant or code must be
+	// before PurgeOAuth deletes it, whatever before says. Revocations
+	// touch only grants that have not expired and codes that expired less
+	// than codeInvalidateSlack ago, so the rows a purge locks and the rows
+	// a revocation locks are disjoint and the two never deadlock, even
+	// when their clocks were read a little apart.
+	PurgeMinAge = time.Minute
+	// codeInvalidateSlack: RevokeAll invalidates codes that expired this
+	// recently too (an exchange's clock may trail RevokeAll's).
+	codeInvalidateSlack = 30 * time.Second
 )
 
 // Request field names in RequestError.
@@ -386,8 +399,8 @@ func (s *Service) ExchangeAuthCode(ctx context.Context, req ExchangeRequest) (To
 	)
 	for attempt := 0; ; attempt++ {
 		err = s.cfg.Store.Write(ctx, func(ctx context.Context, tx StoreTx) error {
-			// The time is taken inside the transaction: a write that waited
-			// on a lock judges expiry at the moment it holds it.
+			// The time is read once the transaction has begun: waiting for
+			// the connection or an earlier attempt does not count.
 			now := s.now()
 			outcome = nil
 			otx, err := oauthTx(tx)
@@ -599,8 +612,8 @@ func (s *Service) RefreshTokens(ctx context.Context, req RefreshRequest) (TokenP
 	)
 	for attempt := 0; ; attempt++ {
 		err = s.cfg.Store.Write(ctx, func(ctx context.Context, tx StoreTx) error {
-			// The time is taken inside the transaction: a write that waited
-			// on a lock judges expiry at the moment it holds it.
+			// The time is read once the transaction has begun: waiting for
+			// the connection or an earlier attempt does not count.
 			now := s.now()
 			outcome = nil
 			otx, err := oauthTx(tx)
@@ -908,6 +921,9 @@ func (s *Service) PurgeOAuth(ctx context.Context, before time.Time, limit int) (
 	}
 	if limit < 1 || limit > MaxPurgeBatch {
 		return OAuthPurged{}, invalidField(fieldLimit)
+	}
+	if limit := s.now().Add(-PurgeMinAge); before.After(limit) {
+		before = limit
 	}
 	n, err := st.PurgeOAuth(ctx, before.UTC().Truncate(timePrecision), limit)
 	if err != nil {

@@ -334,7 +334,10 @@ type OAuthStoreTx interface {
 	// revokes their tokens.
 	RevokeFamilies(ctx context.Context, orgID, subjectID string, at time.Time, reason RevokeReason) (int64, error)
 	// InvalidateAuthCodes marks the unconsumed codes of an org (and
-	// subject, when set) consumed, expired ones too, so a code issued before an offboarding
-	// cannot start a grant after it.
-	InvalidateAuthCodes(ctx context.Context, orgID, subjectID string, at time.Time) (int64, error)
+	// subject, when set) that expire after expiredAfter consumed, so a
+	// code issued before an offboarding cannot start a grant after it.
+	// RevokeAll passes a time slightly before at: an exchange that read
+	// its clock just before still finds its code invalidated, and the
+	// purge never deletes a code that young (PurgeMinAge).
+	InvalidateAuthCodes(ctx context.Context, orgID, subjectID string, at, expiredAfter time.Time) (int64, error)
 }

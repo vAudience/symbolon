@@ -60,7 +60,7 @@ reference implementation.
 |--------------------|--------------------------------------------------------------------------------------------------------------|
 | `Verifier`         | the `*symbolon.Service`. Required.                                                                           |
 | `Realm`            | the realm in every challenge. Required: printable ASCII without `"` or `\`, at most 128 bytes.              |
-| `ResourceMetadata` | the RFC 9728 metadata URL. An absolute `https` URL without user info, fragment, `"`, `\` or control characters. |
+| `ResourceMetadata` | the RFC 9728 metadata URL. An absolute `https` URL (`http` only on `127.0.0.1`, `[::1]` or `localhost`, for a server on its own machine) without user info, fragment, `"`, `\` or control characters. |
 | `AcceptKinds`      | passed to Verify; empty means personal access tokens only. `refresh`, `code` and `device` never verify.      |
 | `Audience`         | passed to Verify: the resource this route serves. Set it to accept OAuth access tokens bound to it; empty refuses them. |
 | `ClientIP`         | extracts the client address for last-used tracking. symbolon can't know which proxies a host trusts, so it never reads `X-Forwarded-For` itself. Nil records no address. |
