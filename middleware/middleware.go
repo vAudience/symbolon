@@ -101,6 +101,9 @@ type Options struct {
 	// AcceptKinds is passed to Verify; empty means personal access tokens
 	// only. A refresh token is never a bearer token: leave it out.
 	AcceptKinds []symbolon.Kind
+	// Audience is passed to Verify: the resource this route serves. Empty
+	// refuses every resource-bound (OAuth access) token.
+	Audience string
 	// ClientIP extracts the client address for last-used tracking. symbolon
 	// cannot know which proxies a host trusts, so it never reads
 	// X-Forwarded-For itself. Nil records no address.
@@ -271,7 +274,7 @@ func (m *Middleware) Authenticate(next http.Handler) http.Handler {
 		if m.o.ClientIP != nil {
 			ip = m.o.ClientIP(r)
 		}
-		p, err := m.o.Verifier.Verify(r.Context(), raw, symbolon.VerifyRequest{AcceptKinds: m.o.AcceptKinds, ClientIP: ip})
+		p, err := m.o.Verifier.Verify(r.Context(), raw, symbolon.VerifyRequest{AcceptKinds: m.o.AcceptKinds, Audience: m.o.Audience, ClientIP: ip})
 		switch {
 		case err == nil:
 			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalKey{}, p)))

@@ -137,3 +137,35 @@ reader pool.
 - The store contract grows by `DeviceStore`/`DeviceStoreTx`. Before v1 that is allowed, and a
   store without them makes the device calls fail with `ErrInvalidConfig` instead of
   compile-breaking hosts that do not use the flow.
+
+## ADR-007 — Authorization code grant: grants as families, checks before writes (2026-12-07)
+
+**Context.**
+- MCP clients authorize with OAuth 2.1: PKCE S256, audience-bound access tokens (RFC 8707) and
+  rotating refresh tokens.
+- An adversarial review of the first design found three problems:
+  - A replay rule that fired on any second use let a code seen in a log kill the session it
+    started.
+  - Strict refresh reuse detection revoked the grant of a client that merely lost a response.
+  - A sliding refresh lifetime made a grant immortal.
+
+**Decision.**
+- **A grant is a stored family** with an absolute expiry. Its tokens carry its id and are
+  revoked with it.
+  - Its token rows are deleted only with the family, so reuse stays detectable for as long as the
+    grant could live.
+- **The binding and the verifier are checked before any write.** Only a full match counts as a
+  use, and only a full second match counts as a replay, which revokes the grant.
+- **A refresh rotates every time.** A retired token presented within a short leeway is refused
+  quietly; later it revokes the grant.
+- **Audience checking lives in Verify**, both ways, and `refresh`/`code` never verify. A host
+  cannot forget either check.
+- **The code carries the id of the grant it will create**, so a replay can find what to revoke.
+- **Clients, redirect registration, consent and HTTP stay with the host.**
+
+**Consequence.**
+- The store contract grows by `OAuthStore`/`OAuthStoreTx`. A store without them fails the OAuth
+  calls with `ErrInvalidConfig`.
+- Two concurrent redemptions of one code end with the grant revoked, by design.
+- Two concurrent refreshes keep the grant.
+

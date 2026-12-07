@@ -26,9 +26,12 @@ const (
 	KindAccess  Kind = "access"
 	KindRefresh Kind = "refresh"
 	KindDevice  Kind = "device"
+	// KindAuthCode is an OAuth authorization code (IssueAuthCode). Like a
+	// device code it is never stored as a token and never verifies.
+	KindAuthCode Kind = "code"
 )
 
-var knownKinds = map[Kind]bool{KindPAT: true, KindAgent: true, KindAccess: true, KindRefresh: true, KindDevice: true}
+var knownKinds = map[Kind]bool{KindPAT: true, KindAgent: true, KindAccess: true, KindRefresh: true, KindDevice: true, KindAuthCode: true}
 
 // Format is the visible shape of one kind of token: <prefix>_<body>.
 type Format struct {

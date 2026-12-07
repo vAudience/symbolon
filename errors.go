@@ -52,13 +52,23 @@ var (
 	ErrExpiredToken = errors.New("symbolon: device code expired")
 	// ErrAccessDenied: the user denied the grant.
 	ErrAccessDenied = errors.New("symbolon: access denied")
-	// ErrInvalidGrant: the device code is malformed, unknown, wrong, or
-	// was already exchanged. A replayed code gets this, never a second
-	// token.
-	ErrInvalidGrant = errors.New("symbolon: invalid device code")
+	// ErrInvalidGrant: the device code, authorization code or refresh
+	// token is malformed, unknown, wrong, expired, bound to another client
+	// or redirect URI, or was already used. A replay gets this, never a
+	// second token.
+	ErrInvalidGrant = errors.New("symbolon: invalid grant")
 	// ErrTooManyPending: StartDevice found DeviceConfig.MaxPending pending
 	// grants. Retry later.
 	ErrTooManyPending = errors.New("symbolon: too many pending device grants")
+
+	// Authorization code grant (OAuth 2.1, docs/oauth.md).
+
+	// ErrInvalidScope: a refresh asked for scopes the grant does not hold.
+	ErrInvalidScope = errors.New("symbolon: scope beyond the grant")
+	// ErrTooManyGrants: the subject already holds
+	// OAuthConfig.MaxFamiliesPerSubject live grants. The code is not
+	// consumed; the subject revokes a grant and authorizes again.
+	ErrTooManyGrants = errors.New("symbolon: too many grants")
 )
 
 // RequestError says which request field broke a rule. It wraps

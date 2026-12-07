@@ -61,7 +61,8 @@ reference implementation.
 | `Verifier`         | the `*symbolon.Service`. Required.                                                                           |
 | `Realm`            | the realm in every challenge. Required: printable ASCII without `"` or `\`, at most 128 bytes.              |
 | `ResourceMetadata` | the RFC 9728 metadata URL. An absolute `https` URL without user info, fragment, `"`, `\` or control characters. |
-| `AcceptKinds`      | passed to Verify; empty means personal access tokens only. Never list `refresh`.                             |
+| `AcceptKinds`      | passed to Verify; empty means personal access tokens only. `refresh`, `code` and `device` never verify.      |
+| `Audience`         | passed to Verify: the resource this route serves. Set it to accept OAuth access tokens bound to it; empty refuses them. |
 | `ClientIP`         | extracts the client address for last-used tracking. symbolon can't know which proxies a host trusts, so it never reads `X-Forwarded-For` itself. Nil records no address. |
 | `ErrorWriter`      | writes refusal bodies (a host's JSON error envelope, for example). It receives a `Failure` with the status, code and required scope. The headers are already set. If it writes a body without calling `WriteHeader`, or writes nothing at all, the refusal still goes out with `f.Status`, never as 200. Nil writes the status alone. |
 | `Observer`         | receives `insufficient_scope`; pass the Observer given to `symbolon.Config`.                                 |

@@ -48,6 +48,7 @@ const (
 	OutcomeRevoked           Outcome = "revoked"
 	OutcomeExpired           Outcome = "expired"
 	OutcomeSubjectRefused    Outcome = "subject_refused"
+	OutcomeAudienceRefused   Outcome = "audience_refused"
 	OutcomeInsufficientScope Outcome = "insufficient_scope"
 	OutcomeUnavailable       Outcome = "unavailable"
 	OutcomeCanceled          Outcome = "canceled"
@@ -58,7 +59,7 @@ const (
 func Outcomes() []Outcome {
 	return []Outcome{
 		OutcomeOK, OutcomeMalformed, OutcomeKindRefused, OutcomeUnknown, OutcomeMismatch, OutcomeCorrupt,
-		OutcomeRevoked, OutcomeExpired, OutcomeSubjectRefused, OutcomeInsufficientScope, OutcomeUnavailable,
+		OutcomeRevoked, OutcomeExpired, OutcomeSubjectRefused, OutcomeAudienceRefused, OutcomeInsufficientScope, OutcomeUnavailable,
 		OutcomeCanceled, OutcomeTouchFailed,
 	}
 }
@@ -97,6 +98,16 @@ const (
 	// device exchanges the approved grant, with GrantID set.
 	EventDeviceApproved EventType = "device_approved"
 	EventDeviceDenied   EventType = "device_denied"
+	// OAuth events. EventCodeIssued reports a consented code (GrantID is
+	// the code, FamilyID the grant it will create); EventCodeExchanged the
+	// first token pair (TokenID is the access token); EventRefreshed a
+	// rotation (TokenID the retired refresh token, ReplacedBy the new one);
+	// EventFamilyRevoked a grant revoked with every token (Count), by the
+	// subject, by RFC 7009 revocation, or for a replay (ReasonReplayed).
+	EventCodeIssued    EventType = "code_issued"
+	EventCodeExchanged EventType = "code_exchanged"
+	EventRefreshed     EventType = "refreshed"
+	EventFamilyRevoked EventType = "family_revoked"
 )
 
 // Event is a token change. Config.OnEvent receives it inside the write
@@ -116,8 +127,10 @@ type Event struct {
 	// GrantID (dvc_…) is the device grant of a device event, and of the
 	// EventIssued that exchanged it.
 	GrantID string
-	// ClientID is the client of a device grant.
+	// ClientID is the client of a device or OAuth grant.
 	ClientID string
+	// FamilyID (fam_…) is the OAuth grant of an OAuth event.
+	FamilyID string
 	// Scopes are the scopes a device event approved, or the issued token's.
 	Scopes Scopes
 }
@@ -125,13 +138,16 @@ type Event struct {
 // RevokeReason is why a token was revoked. The set is closed.
 type RevokeReason string
 
-// Revoke reasons. ReasonRotated is set by Rotate only.
+// Revoke reasons. ReasonRotated is set by Rotate and RefreshTokens only.
 const (
 	ReasonUser        RevokeReason = "user"
 	ReasonAdmin       RevokeReason = "admin"
 	ReasonOffboarded  RevokeReason = "offboarded"
 	ReasonCompromised RevokeReason = "compromised"
 	ReasonRotated     RevokeReason = "rotated"
+	// ReasonReplayed: a code or refresh token was used again, so its grant
+	// was revoked. Set by the library only.
+	ReasonReplayed RevokeReason = "replayed"
 )
 
 var callerReasons = map[RevokeReason]bool{ReasonUser: true, ReasonAdmin: true, ReasonOffboarded: true, ReasonCompromised: true}

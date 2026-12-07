@@ -80,7 +80,7 @@ func TestAuthenticate_ResponseTable(t *testing.T) {
 	e := newEnv(t, nil)
 	read := e.kit.Issue(t, nil).Secret.Reveal()
 	writeOnly := e.kit.Issue(t, func(r *symbolon.IssueRequest) { r.Scopes = []symbolon.Scope{storetest.ScopeWrite} }).Secret.Reveal()
-	refresh := e.kit.Issue(t, func(r *symbolon.IssueRequest) { r.Kind = symbolon.KindRefresh }).Secret.Reveal()
+	agent := e.kit.Issue(t, func(r *symbolon.IssueRequest) { r.Kind = symbolon.KindAgent }).Secret.Reveal()
 
 	challenge := `Bearer realm="askur"`
 	withMeta := `, resource_metadata="` + metadata + `"`
@@ -113,7 +113,7 @@ func TestAuthenticate_ResponseTable(t *testing.T) {
 			r.Header.Set("Authorization", "Bearer "+read)
 		}, http.StatusBadRequest, challenge + `, error="invalid_request"`},
 		{"garbage token", bearer("Bearer abc.def"), http.StatusUnauthorized, challenge + `, error="invalid_token"` + withMeta},
-		{"refresh token as bearer", bearer("Bearer " + refresh), http.StatusUnauthorized, challenge + `, error="invalid_token"` + withMeta},
+		{"agent token on a PAT route", bearer("Bearer " + agent), http.StatusUnauthorized, challenge + `, error="invalid_token"` + withMeta},
 		{"insufficient scope", bearer("Bearer " + writeOnly), http.StatusForbidden,
 			challenge + `, error="insufficient_scope", scope="items:read"` + withMeta},
 	}

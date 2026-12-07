@@ -213,3 +213,103 @@ type DeviceStoreTx interface {
 	// token and returns how many rows changed (0 or 1).
 	ConsumeDevice(ctx context.Context, id, tokenID string, now time.Time) (int64, error)
 }
+
+// AuthCodeRecord is a stored authorization code. It holds the hash of the
+// code, never the code. Optional text columns use "" for NULL.
+type AuthCodeRecord struct {
+	ID            string
+	HashAlg       int
+	CodeHash      string
+	ClientID      string
+	RedirectURI   string
+	CodeChallenge string
+	Resource      string
+	Scopes        string
+	OrgID         string
+	SubjectType   string
+	SubjectID     string
+	CreatedBy     string
+	TokenName     string
+	// FamilyID is the bare id of the family the exchange creates. It is
+	// drawn with the code, so a replay can revoke what the first exchange
+	// minted.
+	FamilyID   string
+	CreatedAt  time.Time
+	ExpiresAt  time.Time
+	ConsumedAt *time.Time
+}
+
+// FamilyRecord is a stored token family: one consented OAuth grant.
+// Optional text columns use "" for NULL.
+type FamilyRecord struct {
+	ID          string
+	OrgID       string
+	SubjectType string
+	SubjectID   string
+	ClientID    string
+	Resource    string
+	Scopes      string
+	Name        string
+	CreatedBy   string
+	CreatedAt   time.Time
+	// ExpiresAt is absolute: no token of the family outlives it.
+	ExpiresAt       time.Time
+	LastRefreshedAt *time.Time
+	RevokedAt       *time.Time
+	RevokedReason   string
+}
+
+// FamilyQuery selects the live families of one subject.
+type FamilyQuery struct {
+	OrgID     string
+	SubjectID string
+	// Now excludes families that expired at or before it.
+	Now   time.Time
+	Limit int
+}
+
+// OAuthStore is the part of the storage contract the authorization code
+// grant uses. The sqlstore package implements it; a Service whose Store
+// does not refuses every OAuth call with ErrInvalidConfig.
+type OAuthStore interface {
+	// GetAuthCode reads one code by its bare id, on the read path, so a
+	// guessed code never takes the write lock. None is ErrNotFound.
+	GetAuthCode(ctx context.Context, id string) (AuthCodeRecord, error)
+	// ListFamilies reads the unrevoked, unexpired families of a subject in
+	// (created_at, id) order.
+	ListFamilies(ctx context.Context, q FamilyQuery) ([]FamilyRecord, error)
+	// PurgeOAuth deletes codes that expired before the given time, and
+	// families that expired before it together with their tokens, in one
+	// transaction. It returns how many codes and families it deleted.
+	PurgeOAuth(ctx context.Context, before time.Time) (int64, error)
+}
+
+// OAuthStoreTx is the OAuth part of a write transaction. A StoreTx of an
+// OAuthStore implements it.
+type OAuthStoreTx interface {
+	// InsertAuthCode adds a code. An existing id is ErrDuplicateID.
+	InsertAuthCode(ctx context.Context, r AuthCodeRecord) error
+	// GetAuthCode reads one code inside the transaction.
+	GetAuthCode(ctx context.Context, id string) (AuthCodeRecord, error)
+	// ConsumeAuthCode marks an unconsumed, unexpired code consumed and
+	// returns how many rows changed (0 or 1): the arbiter between
+	// concurrent exchanges.
+	ConsumeAuthCode(ctx context.Context, id string, now time.Time) (int64, error)
+	// InsertFamily adds a family. An existing id is ErrDuplicateID.
+	InsertFamily(ctx context.Context, r FamilyRecord) error
+	// GetFamily reads one family. None is ErrNotFound.
+	GetFamily(ctx context.Context, id string) (FamilyRecord, error)
+	// CountLiveFamilies counts the unrevoked, unexpired families of a
+	// subject.
+	CountLiveFamilies(ctx context.Context, orgID, subjectID string, now time.Time) (int64, error)
+	// TouchFamily records a refresh.
+	TouchFamily(ctx context.Context, id string, at time.Time) error
+	// RevokeFamily marks an unrevoked family revoked and revokes its
+	// unrevoked tokens, keeping earlier revocations. It returns how many
+	// tokens it revoked.
+	RevokeFamily(ctx context.Context, id string, at time.Time, reason RevokeReason) (int64, error)
+	// RevokeFamilies marks every unrevoked family of an org (and subject,
+	// when set) revoked, for RevokeAll; their tokens are revoked by
+	// StoreTx.Revoke.
+	RevokeFamilies(ctx context.Context, orgID, subjectID string, at time.Time, reason RevokeReason) (int64, error)
+}

@@ -61,6 +61,7 @@ fuzz-short: ## Each fuzz target for FUZZ_TIME
 	go test -run '^$$' -fuzz '^FuzzScope$$' -fuzztime $(FUZZ_TIME) -fuzzminimizetime $(FUZZ_MINIMIZE) .
 	go test -run '^$$' -fuzz '^FuzzClientIP$$' -fuzztime $(FUZZ_TIME) -fuzzminimizetime $(FUZZ_MINIMIZE) .
 	go test -run '^$$' -fuzz '^FuzzUserCode$$' -fuzztime $(FUZZ_TIME) -fuzzminimizetime $(FUZZ_MINIMIZE) .
+	go test -run '^$$' -fuzz '^FuzzPKCE$$' -fuzztime $(FUZZ_TIME) -fuzzminimizetime $(FUZZ_MINIMIZE) .
 	go test -run '^$$' -fuzz '^FuzzBearerHeader$$' -fuzztime $(FUZZ_TIME) -fuzzminimizetime $(FUZZ_MINIMIZE) ./middleware
 
 integration: ## Conformance suite on real PostgreSQL (testcontainers)

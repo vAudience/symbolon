@@ -46,9 +46,19 @@ Migration 2 creates `symbolon_device_grants` ([device.md](device.md)):
 - `symbolon_device_grants_expires`, behind `PurgeDeviceGrants`
 - like `kind`, `status` has no `CHECK` constraint
 
-The table already has every column the device flow and the OAuth authorization server will need:
+Migration 3 creates the OAuth tables ([oauth.md](oauth.md)):
+
+- `symbolon_token_families`: one row per grant (subject, client, resource, scopes, an absolute
+  `expires_at`, last refresh, revocation), with indexes behind `ListGrants` and `PurgeOAuth`
+- `symbolon_auth_codes`: one row per authorization code, the hash of the code, never the code;
+  its binding (client, redirect URI, S256 challenge, resource, scopes, subject) and the id of the
+  grant its exchange creates
+- `symbolon_tokens_family`, a partial index on `symbolon_tokens.family_id`, behind grant
+  revocation and purge
+
+`symbolon_tokens` already had every column the device flow and the OAuth authorization server will need:
 `client_id`, `resource`, `family_id`, `created_by`. They are nullable, so later releases only add
-and never rebuild. `kind` has no `CHECK` constraint: the library validates it, and SQLite can't
+and never rebuild; migration 3 added none. `kind` has no `CHECK` constraint: the library validates it, and SQLite can't
 drop a constraint without rebuilding the table.
 
 Times are stored as fixed-width UTC text with six fractional digits

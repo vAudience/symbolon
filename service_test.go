@@ -92,8 +92,9 @@ func TestIssue_RefusesBadRequests(t *testing.T) {
 		field string
 		mod   func(*symbolon.IssueRequest)
 	}{
-		"unconfigured kind":  {"Kind", func(r *symbolon.IssueRequest) { r.Kind = symbolon.KindAccess }},
 		"device kind":        {"Kind", func(r *symbolon.IssueRequest) { r.Kind = symbolon.KindDevice }},
+		"code kind":          {"Kind", func(r *symbolon.IssueRequest) { r.Kind = symbolon.KindAuthCode }},
+		"refresh kind":       {"Kind", func(r *symbolon.IssueRequest) { r.Kind = symbolon.KindRefresh }},
 		"unknown kind":       {"Kind", func(r *symbolon.IssueRequest) { r.Kind = "session" }},
 		"bad org":            {"OrgID", func(r *symbolon.IssueRequest) { r.OrgID = "ACME" }},
 		"bad subject type":   {"SubjectType", func(r *symbolon.IssueRequest) { r.SubjectType = "User" }},
@@ -250,11 +251,11 @@ func TestAdversarial_WrongSecretRevealsNoRowState(t *testing.T) {
 func TestAdversarial_KindsAreKeptApart(t *testing.T) {
 	k, _ := kit(t, nil)
 	ctx := context.Background()
-	refresh := k.Issue(t, func(r *symbolon.IssueRequest) { r.Kind = symbolon.KindRefresh })
+	access := k.Issue(t, func(r *symbolon.IssueRequest) { r.Kind = symbolon.KindAccess; r.Resource = "https://askur.test/mcp" })
 	agent := k.Issue(t, func(r *symbolon.IssueRequest) { r.Kind = symbolon.KindAgent })
 
-	_, err := k.Service.Verify(ctx, refresh.Secret.Reveal(), symbolon.VerifyRequest{})
-	require.ErrorIs(t, err, symbolon.ErrInvalid, "a refresh token is not a bearer token on a default route")
+	_, err := k.Service.Verify(ctx, access.Secret.Reveal(), symbolon.VerifyRequest{})
+	require.ErrorIs(t, err, symbolon.ErrInvalid, "an access token is not a bearer token on a default route")
 	assert.Equal(t, symbolon.OutcomeKindRefused, k.Observer.Last())
 	_, err = k.Service.Verify(ctx, agent.Secret.Reveal(), symbolon.VerifyRequest{AcceptKinds: []symbolon.Kind{symbolon.KindPAT}})
 	require.ErrorIs(t, err, symbolon.ErrInvalid)
@@ -472,7 +473,7 @@ func TestOutcomes_AreClosedAndUnique(t *testing.T) {
 		require.Regexp(t, `^[a-z_]+$`, string(o))
 		seen[o] = true
 	}
-	assert.Len(t, seen, 13)
+	assert.Len(t, seen, 14)
 }
 
 var _ io.Reader = (*replayReader)(nil)
@@ -495,18 +496,18 @@ func TestVerify_ObserverNeverSeesMadeUpIDs(t *testing.T) {
 		c.Observer = observerFunc(func(_ context.Context, e symbolon.VerifyEvent) { seen = append(seen, e) })
 	})
 	_ = k
-	refresh := k2.Issue(t, func(r *symbolon.IssueRequest) { r.Kind = symbolon.KindRefresh })
+	agent := k2.Issue(t, func(r *symbolon.IssueRequest) { r.Kind = symbolon.KindAgent })
 	unknown := symbolon.ForgeToken(storetest.PrefixPAT, strings.Repeat("Z", symbolon.IDLength), strings.Repeat("Q", symbolon.SecretLength))
-	_, _ = k2.Service.Verify(context.Background(), refresh.Secret.Reveal(), symbolon.VerifyRequest{})
+	_, _ = k2.Service.Verify(context.Background(), agent.Secret.Reveal(), symbolon.VerifyRequest{})
 	_, _ = k2.Service.Verify(context.Background(), unknown, symbolon.VerifyRequest{})
 	require.Len(t, seen, 2)
 	for _, e := range seen {
 		assert.Empty(t, e.TokenID, "%s carries no id", e.Outcome)
 	}
-	forged := symbolon.ForgeToken(storetest.PrefixRefresh, bare(refresh.Token.ID), strings.Repeat("Q", symbolon.SecretLength))
-	_, _ = k2.Service.Verify(context.Background(), forged, symbolon.VerifyRequest{AcceptKinds: []symbolon.Kind{symbolon.KindRefresh}})
+	forged := symbolon.ForgeToken(storetest.PrefixAgent, bare(agent.Token.ID), strings.Repeat("Q", symbolon.SecretLength))
+	_, _ = k2.Service.Verify(context.Background(), forged, symbolon.VerifyRequest{AcceptKinds: []symbolon.Kind{symbolon.KindAgent}})
 	assert.Equal(t, symbolon.OutcomeMismatch, seen[2].Outcome)
-	assert.Equal(t, refresh.Token.ID, seen[2].TokenID, "an id the store knows is reported")
+	assert.Equal(t, agent.Token.ID, seen[2].TokenID, "an id the store knows is reported")
 }
 
 type observerFunc func(context.Context, symbolon.VerifyEvent)

@@ -83,6 +83,10 @@ type Config struct {
 	// flow needs a Store that implements DeviceStore and formats for
 	// KindDevice (the device code) and KindAgent (the issued token).
 	Device DeviceConfig
+	// OAuth configures the authorization code grant (OAuth 2.1). The grant
+	// needs a Store that implements OAuthStore and formats for
+	// KindAuthCode, KindAccess and KindRefresh.
+	OAuth OAuthConfig
 	// LastUsedInterval is the minimum time between last-used writes for one
 	// token. Zero means DefaultLastUsedInterval.
 	LastUsedInterval time.Duration
@@ -148,11 +152,14 @@ func New(cfg Config) (*Service, error) {
 		return nil, invalidConfig(cfgMaxLifetime)
 	}
 	for k, d := range cfg.KindLifetimes {
-		if !knownKinds[k] || k == KindDevice || d <= 0 {
+		if !knownKinds[k] || k == KindDevice || k == KindAuthCode || d <= 0 {
 			return nil, invalidConfig(cfgKindLifetimes)
 		}
 	}
 	if err := cfg.Device.normalise(); err != nil {
+		return nil, err
+	}
+	if err := cfg.OAuth.normalise(); err != nil {
 		return nil, err
 	}
 	if cfg.LastUsedInterval < 0 {
@@ -189,8 +196,15 @@ func (s *Service) observe(ctx context.Context, o Outcome, k Kind, id string) {
 // VerifyRequest narrows what Verify accepts.
 type VerifyRequest struct {
 	// AcceptKinds lists the kinds this caller takes. Empty means KindPAT
-	// only, so a refresh or device token is never accepted by accident.
+	// only. Refresh tokens, device codes and authorization codes never
+	// verify, whatever the list says: they are redeemed, not presented.
 	AcceptKinds []Kind
+	// Audience is the resource (RFC 8707) this caller serves. A token bound
+	// to a resource verifies only where Audience equals it exactly, and a
+	// non-empty Audience accepts only tokens bound to it: an OAuth access
+	// token is never accepted on a route that does not name its audience,
+	// and a PAT never on one that does.
+	Audience string
 	// ClientIP is recorded with last-used when Config.RecordIP is set.
 	ClientIP string
 }
@@ -210,7 +224,7 @@ func (s *Service) Verify(ctx context.Context, raw string, req VerifyRequest) (Pr
 	// Until a row confirms the id, it is whatever the sender typed: an
 	// Observer that labels by it would grow without bound, so the id is
 	// only reported once the store knows it.
-	if !acceptsKind(req.AcceptKinds, pt.kind) {
+	if neverBearer[pt.kind] || !acceptsKind(req.AcceptKinds, pt.kind) {
 		s.observe(ctx, OutcomeKindRefused, pt.kind, "")
 		return Principal{}, ErrInvalid
 	}
@@ -246,6 +260,10 @@ func (s *Service) Verify(ctx context.Context, raw string, req VerifyRequest) (Pr
 	}
 	if !now.Before(rec.ExpiresAt) {
 		s.observe(ctx, OutcomeExpired, pt.kind, tokenID)
+		return Principal{}, ErrInvalid
+	}
+	if subtle.ConstantTimeCompare([]byte(rec.Resource), []byte(req.Audience)) != 1 {
+		s.observe(ctx, OutcomeAudienceRefused, pt.kind, tokenID)
 		return Principal{}, ErrInvalid
 	}
 	p := Principal{
@@ -342,6 +360,9 @@ func (s *Service) touch(ctx context.Context, rec Record, now time.Time, clientIP
 	}
 }
 
+// neverBearer are the kinds Verify refuses whatever the caller accepts.
+var neverBearer = map[Kind]bool{KindRefresh: true, KindDevice: true, KindAuthCode: true}
+
 func acceptsKind(accept []Kind, k Kind) bool {
 	if len(accept) == 0 {
 		return k == KindPAT
@@ -406,9 +427,9 @@ type Issued struct {
 // Issue creates a token.
 func (s *Service) Issue(ctx context.Context, req IssueRequest) (Issued, error) {
 	prefix, ok := s.formats.prefixOf(req.Kind)
-	// A device code is minted by StartDevice only: issued as a token it
-	// would be a device code with no grant behind it.
-	if !ok || req.Kind == KindDevice {
+	// Device codes, authorization codes and refresh tokens are minted by
+	// their grants only: issued here they would have no grant behind them.
+	if !ok || req.Kind == KindDevice || req.Kind == KindAuthCode || req.Kind == KindRefresh {
 		return Issued{}, invalidField(fieldKind)
 	}
 	now := s.now()
@@ -463,7 +484,8 @@ func (s *Service) writeErr(ctx context.Context, err error) error {
 	case err == nil:
 		return nil
 	case errors.Is(err, ErrInvalidRequest), errors.Is(err, ErrNotFound), errors.Is(err, ErrRevoked),
-		errors.Is(err, ErrKindNotConfigured), errors.Is(err, ErrTooManyPending), errors.Is(err, ErrInvalidConfig):
+		errors.Is(err, ErrKindNotConfigured), errors.Is(err, ErrTooManyPending), errors.Is(err, ErrInvalidConfig),
+		errors.Is(err, ErrTooManyGrants), errors.Is(err, ErrInvalidGrant), errors.Is(err, ErrInvalidScope):
 		return err
 	case ctx.Err() != nil:
 		return ctx.Err()
@@ -630,10 +652,22 @@ func (s *Service) Revoke(ctx context.Context, req RevokeRequest) error {
 		if err != nil || n == 0 {
 			return err // already revoked: idempotent, no second event
 		}
-		return s.emit(ctx, tx, Event{
+		if err := s.emit(ctx, tx, Event{
 			Type: EventRevoked, TokenID: TokenIDPrefix + id, Kind: rec.Kind, OrgID: rec.OrgID,
 			SubjectType: rec.SubjectType, SubjectID: rec.SubjectID, Actor: req.Actor, Reason: req.Reason,
-		})
+		}); err != nil {
+			return err
+		}
+		if rec.FamilyID == "" {
+			return nil
+		}
+		// A token of an OAuth grant ends the grant: its sibling could
+		// otherwise mint new tokens.
+		otx, err := oauthTx(tx)
+		if err != nil {
+			return err
+		}
+		return s.revokeFamily(ctx, tx, otx, rec.FamilyID, req.Reason, actorOr(req.Actor, req.SubjectID), now)
 	})
 	return s.writeErr(ctx, err)
 }
@@ -680,6 +714,12 @@ func (s *Service) RevokeAll(ctx context.Context, req RevokeAllRequest) (int64, e
 		n, err = tx.Revoke(ctx, RevokeQuery{OrgID: req.OrgID, SubjectID: req.SubjectID, At: now, Reason: req.Reason})
 		if err != nil {
 			return err
+		}
+		// Their grants end too, so ListGrants no longer shows them.
+		if otx, ok := tx.(OAuthStoreTx); ok {
+			if _, err := otx.RevokeFamilies(ctx, req.OrgID, req.SubjectID, now, req.Reason); err != nil {
+				return err
+			}
 		}
 		return s.emit(ctx, tx, Event{
 			Type: EventRevokedAll, OrgID: req.OrgID, SubjectID: req.SubjectID, Actor: req.Actor,
@@ -737,6 +777,10 @@ func (s *Service) rotate(ctx context.Context, req RotateRequest, oldID string, n
 			}
 			if old.RevokedAt != nil || !now.Before(old.ExpiresAt) {
 				return ErrRevoked
+			}
+			// An OAuth token is renewed by RefreshTokens, within its grant.
+			if old.FamilyID != "" {
+				return invalidField(fieldKind)
 			}
 			if err := s.checkExpiry(old.Kind, req.ExpiresAt, now); err != nil {
 				return err

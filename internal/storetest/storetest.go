@@ -49,6 +49,8 @@ const (
 	PrefixAgent   = "sym_agt"
 	PrefixRefresh = "sym_rt"
 	PrefixDevice  = "sym_dvc"
+	PrefixAccess  = "sym_at"
+	PrefixCode    = "sym_cod"
 
 	ScopeRead  symbolon.Scope = "items:read"
 	ScopeWrite symbolon.Scope = "items:write"
@@ -133,6 +135,7 @@ func NewKit(t *testing.T, h Harness, tweak func(*symbolon.Config)) Kit {
 		Kinds: map[symbolon.Kind]symbolon.Format{
 			symbolon.KindPAT: {Prefix: PrefixPAT}, symbolon.KindAgent: {Prefix: PrefixAgent},
 			symbolon.KindRefresh: {Prefix: PrefixRefresh}, symbolon.KindDevice: {Prefix: PrefixDevice},
+			symbolon.KindAccess: {Prefix: PrefixAccess}, symbolon.KindAuthCode: {Prefix: PrefixCode},
 		},
 		Scopes:      []symbolon.Scope{ScopeRead, ScopeWrite},
 		MaxLifetime: 90 * 24 * time.Hour,
@@ -182,6 +185,7 @@ func Run(t *testing.T, open func(t *testing.T) Harness) {
 	t.Run("CanceledIsNotAnOutage", func(t *testing.T) { testCanceled(t, open(t)) })
 	t.Run("Migrate", func(t *testing.T) { testMigrate(t, open(t)) })
 	runDevice(t, open)
+	runOAuth(t, open)
 }
 
 func fullRecord(id string) symbolon.Record {

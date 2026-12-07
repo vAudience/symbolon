@@ -50,6 +50,12 @@ The device flow (`StartDevice`, `LookupUserCode`, `ApproveDevice`, `DenyDevice`,
 `PurgeDeviceGrants`) lets a person approve a device on another screen; the device then receives a
 `KindAgent` token, minted once at its first poll after approval. See [docs/device.md](docs/device.md).
 
+The authorization code grant (`IssueAuthCode`, `ExchangeAuthCode`, `RefreshTokens`,
+`RevokeOAuthToken`, `ListGrants`, `RevokeGrant`, `PurgeOAuth`) holds the token side of an OAuth
+2.1 authorization server: PKCE S256 codes, audience-bound access tokens, rotating refresh tokens
+with reuse detection, and grants that end as a whole. The host keeps clients, consent and the HTTP
+endpoints. See [docs/oauth.md](docs/oauth.md).
+
 **Rate-limit by client address before `Authenticate`.** Every well-formed token costs one store
 read, whether it exists or not.
 
@@ -63,11 +69,12 @@ read, whether it exists or not.
 | `MaxLifetime`           | the longest expiry Issue and Rotate accept. Required: every token expires.                               |
 | `KindLifetimes`         | per-kind overrides of `MaxLifetime`, e.g. a longer bound for device-paired agent tokens.                |
 | `Device`                | the device flow: code lifetime (10 min), poll interval (5 s), pending cap (1000). [device.md](docs/device.md) |
+| `OAuth`                 | the code grant: code lifetime (60 s), grant lifetime (90 days), refresh reuse leeway (10 s), grants per subject (20). [oauth.md](docs/oauth.md) |
 | `LastUsedInterval`      | how often last-used is written for a busy token. Default 1 minute.                                       |
 | `RecordIP`              | stores the client address with last-used. Off by default, because an address is personal data.          |
 | `ValidateOwner`         | accepts org, subject and actor ids. The default accepts a lowercase UUID v4 or a prefixed NanoID.       |
 | `CheckSubject`          | called on every successful Verify; refuse principals whose user left the org.                            |
-| `OnEvent`               | called inside the write transaction of Issue, Revoke, RevokeAll, Rotate and the device decisions and exchange, with its `Executor`. Write your audit row here; an error rolls the change back. |
+| `OnEvent`               | called inside the write transaction of Issue, Revoke, RevokeAll, Rotate, the device decisions and exchange, and every OAuth change, with its `Executor`. Write your audit row here; an error rolls the change back. |
 | `Observer`              | receives every Verify outcome. symbolon never logs.                                                      |
 | `Clock`                 | the time source; default `time.Now`.                                                                     |
 | `Rand`                  | the entropy source; default `crypto/rand`. For tests only; never set it in production.                  |
@@ -77,6 +84,7 @@ read, whether it exists or not.
 - [Token format](docs/tokens.md): the spec, the scanner regex, the checksum, hashing and the
   verification order.
 - [Device authorization grant](docs/device.md): the flow, codes, polling and events.
+- [Authorization code grant](docs/oauth.md): codes, grants, rotation, reuse and audience binding.
 - [Errors and outcomes](docs/errors.md)
 - [Middleware](docs/middleware.md): the response table and header rules.
 - [Storage](docs/storage.md): the schema, `Migrate` and the SQLite handles.

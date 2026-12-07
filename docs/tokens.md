@@ -20,8 +20,10 @@ tokens can implement it from this page alone.
 The body (`id` + `secret` + `checksum`) is always exactly 50 characters. A prefix may contain `_`
 because the body has a fixed width, so the parser never has to guess where the prefix ends.
 
-A service configures one prefix per **kind**: `pat` (personal access token) today; `agent`, `access`,
-`refresh` and `device` are reserved for the device flow and the OAuth authorization server. No
+A service configures one prefix per **kind**: `pat` (personal access token), `agent` (issued by the
+device flow), `device` (a device code), and `code`, `access` and `refresh` for the OAuth
+authorization code grant ([oauth.md](oauth.md)). `device`, `code` and `refresh` never verify as
+bearer tokens. No
 configured prefix may equal another or be another prefix plus `_` (`askur` together with `askur_pat`
 is refused), so every token belongs to exactly one kind.
 
