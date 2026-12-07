@@ -38,6 +38,7 @@ func runOAuthAdversarial(t *testing.T, open func(t *testing.T) Harness) {
 	t.Run("OAuthRefreshPrunesDeadRows", func(t *testing.T) { testOAuthPrune(t, open(t)) })
 	t.Run("OAuthExpiredGrantIsLeftToThePurge", func(t *testing.T) { testOAuthExpiredGrantRevoke(t, open(t)) })
 	t.Run("OAuthRotationCap", func(t *testing.T) { testOAuthRotationCap(t, open(t)) })
+	t.Run("OAuthPurgeMargins", func(t *testing.T) { testOAuthPurgeMargins(t, open(t)) })
 	t.Run("OAuthHostRevokeActor", func(t *testing.T) { testOAuthHostRevokeActor(t, open(t)) })
 	t.Run("OAuthDefaultLifetimes", func(t *testing.T) { testOAuthDefaultLifetimes(t, open(t)) })
 }
@@ -588,6 +589,37 @@ func testOAuthExpiredGrantRevoke(t *testing.T, h Harness) {
 	n, err := k.Service.PurgeOAuth(ctx, k.Clock.Now(), 10)
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), n.Grants)
+}
+
+// testOAuthPurgeMargins pins the bounds that keep purge and revocations
+// on disjoint rows: a code 45 s past its expiry is neither invalidated by
+// RevokeAll (30 s slack) nor purged (PurgeMinAge); a grant 30 s past its
+// expiry is neither revoked nor purged.
+func testOAuthPurgeMargins(t *testing.T, h Harness) {
+	k := OAuthKit(t, h, func(c *symbolon.Config) { c.OAuth.FamilyLifetime = time.Hour })
+	ctx := context.Background()
+	pair := k.exchange(t)
+	k.Clock.Advance(time.Hour - symbolon.DefaultAuthCodeLifetime - 15*time.Second)
+	code := k.IssueCode(t, nil)
+	k.Clock.Advance(symbolon.DefaultAuthCodeLifetime + 45*time.Second) // code: expired 45 s ago; grant: 30 s ago
+
+	_, err := k.Service.RevokeAll(ctx, symbolon.RevokeAllRequest{OrgID: OrgA, SubjectID: UserA, Reason: symbolon.ReasonOffboarded})
+	require.NoError(t, err)
+	got, err := k.Store.GetAuthCode(ctx, strings.TrimPrefix(code.ID, symbolon.AuthCodeIDPrefix))
+	require.NoError(t, err)
+	assert.Nil(t, got.ConsumedAt, "a code past the 30 s slack is not locked by RevokeAll")
+	n, err := k.Service.PurgeOAuth(ctx, k.Clock.Now(), 100)
+	require.NoError(t, err)
+	assert.Zero(t, n.Codes, "nor by the purge (PurgeMinAge)")
+	assert.Zero(t, n.Grants, "a grant 30 s past expiry is the purge's only after PurgeMinAge")
+	var fam symbolon.FamilyRecord
+	require.NoError(t, k.Store.Write(ctx, func(ctx context.Context, tx symbolon.StoreTx) error {
+		otx, _ := tx.(symbolon.OAuthStoreTx)
+		var err error
+		fam, err = otx.GetFamily(ctx, strings.TrimPrefix(pair.GrantID, symbolon.FamilyIDPrefix))
+		return err
+	}))
+	assert.Nil(t, fam.RevokedAt, "an expired grant is not revoked by RevokeAll")
 }
 
 // testOAuthDefaultLifetimes: without KindLifetimes an access token lives

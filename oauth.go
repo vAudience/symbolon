@@ -913,7 +913,11 @@ func (s *Service) RevokeGrant(ctx context.Context, req RevokeGrantRequest) error
 // time, with all their tokens, and at most limit codes that expired before
 // it and can no longer be replayed against a grant (unconsumed, or their
 // grant is gone). Hosts run it from a periodic sweep, repeating while a
-// batch comes back full.
+// batch comes back full, one sweep at a time per database: two
+// concurrent purges may deadlock each other (one fails with
+// ErrUnavailable, the next sweep finishes). A before later than
+// now - PurgeMinAge is treated as now - PurgeMinAge (a floor, not an
+// error).
 func (s *Service) PurgeOAuth(ctx context.Context, before time.Time, limit int) (OAuthPurged, error) {
 	st, err := s.oauthStore()
 	if err != nil {

@@ -97,8 +97,9 @@ type Options struct {
 	Realm string
 	// ResourceMetadata is the RFC 9728 protected resource metadata URL,
 	// added to 401 and 403 challenges when set. It must be an absolute
-	// https URL (http only on 127.0.0.1, [::1] or localhost) without '"',
-	// '\' or control characters.
+	// https URL (http only on 127.0.0.1, [::1] or localhost, for a server
+	// developed or tested on its own machine) without '"', '\' or control
+	// characters.
 	ResourceMetadata string
 	// AcceptKinds is passed to Verify; empty means personal access tokens
 	// only. A refresh token is never a bearer token: leave it out.

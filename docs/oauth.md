@@ -178,7 +178,12 @@ Only an outage is an error.
   Revocations touch only grants that have not expired and codes that expired at most 30 s ago,
   so a purge and a revocation never lock the same row and cannot deadlock, even when their
   clocks were read a moment apart. `RevokeAll` invalidates those just-expired codes so that an
-  exchange whose clock trails its own still finds its code consumed.
+  exchange whose clock trails its own still finds its code consumed. The guarantee assumes the
+  host's instances keep their clocks within 30 s of each other.
+
+  Run one purge at a time per database (a single sweeper, or a lock around it): two purges
+  deleting overlapping batches may deadlock each other on PostgreSQL. One of them then fails with
+  `ErrUnavailable` and the next sweep finishes the work; nothing is lost.
 
   A rotated refresh token's row therefore lives as long as its grant could, and a consumed
   code exactly as long as its grant, so both reuse and a late code replay stay detectable. A
