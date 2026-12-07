@@ -85,6 +85,17 @@ func TestNew_RefusesUnusableConfig(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestIssue_RefusesAnUnconfiguredKind(t *testing.T) {
+	k, _ := kit(t, func(c *symbolon.Config) { delete(c.Kinds, symbolon.KindAgent) })
+	_, err := k.Service.Issue(context.Background(), symbolon.IssueRequest{
+		Kind: symbolon.KindAgent, OrgID: storetest.OrgA, SubjectType: storetest.UserType, SubjectID: storetest.UserA,
+		Name: "n", Scopes: []symbolon.Scope{storetest.ScopeRead}, ExpiresAt: k.Clock.Now().Add(time.Hour),
+	})
+	var re *symbolon.RequestError
+	require.ErrorAs(t, err, &re, "a known kind without a format is refused")
+	assert.Equal(t, "Kind", re.Field)
+}
+
 func TestIssue_RefusesBadRequests(t *testing.T) {
 	k, _ := kit(t, nil)
 	now := k.Clock.Now()
@@ -132,6 +143,7 @@ func TestIssue_ReturnsTheStoredToken(t *testing.T) {
 	iss := k.Issue(t, func(r *symbolon.IssueRequest) {
 		r.Kind, r.SubjectType, r.CreatedBy = symbolon.KindAccess, "agent", storetest.UserB
 		r.ClientID, r.Resource, r.Metadata = "cli", "https://api.example.com/", json.RawMessage(`{"host":"h"}`)
+		r.ExpiresAt = k.Clock.Now().Add(symbolon.DefaultAccessLifetime) // access tokens default to an hour
 		r.Scopes = []symbolon.Scope{storetest.ScopeWrite, storetest.ScopeRead, storetest.ScopeRead}
 	})
 	tok := iss.Token
@@ -252,7 +264,9 @@ func TestAdversarial_WrongSecretRevealsNoRowState(t *testing.T) {
 func TestAdversarial_KindsAreKeptApart(t *testing.T) {
 	k, _ := kit(t, nil)
 	ctx := context.Background()
-	access := k.Issue(t, func(r *symbolon.IssueRequest) { r.Kind = symbolon.KindAccess; r.Resource = "https://askur.test/mcp" })
+	access := k.Issue(t, func(r *symbolon.IssueRequest) {
+		r.Kind, r.Resource, r.ExpiresAt = symbolon.KindAccess, "https://askur.test/mcp", k.Clock.Now().Add(symbolon.DefaultAccessLifetime)
+	})
 	agent := k.Issue(t, func(r *symbolon.IssueRequest) { r.Kind = symbolon.KindAgent })
 
 	_, err := k.Service.Verify(ctx, access.Secret.Reveal(), symbolon.VerifyRequest{})

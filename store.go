@@ -315,16 +315,22 @@ type OAuthStoreTx interface {
 	// refresh's first write, so the family row is locked before any token
 	// row: the global order is family, then tokens.
 	TouchFamily(ctx context.Context, id string, at time.Time) (int64, error)
-	// RevokeFamily marks an unrevoked family revoked and revokes its
-	// unrevoked tokens, keeping earlier revocations, family row first. It
-	// reports whether the family changed and how many tokens it revoked.
+	// RevokeFamily marks an unrevoked, unexpired family revoked and then
+	// revokes its unrevoked tokens, keeping earlier revocations, family row
+	// first. It reports whether the family changed and how many tokens it
+	// revoked; an unchanged family revokes no token. An expired family is
+	// left to PurgeOAuth.
 	RevokeFamily(ctx context.Context, id string, at time.Time, reason RevokeReason) (bool, int64, error)
-	// RevokeFamilies marks every unrevoked family of an org (and subject,
-	// when set) revoked, for RevokeAll, before StoreTx.Revoke revokes their
-	// tokens.
+	// PruneFamilyTokens deletes a family's access tokens past expiry and
+	// its rotated refresh tokens past their own expiry, inside a refresh
+	// (the family row is already locked). It returns how many it deleted.
+	PruneFamilyTokens(ctx context.Context, familyID string, at time.Time) (int64, error)
+	// RevokeFamilies marks every unrevoked, unexpired family of an org
+	// (and subject, when set) revoked, for RevokeAll, before StoreTx.Revoke
+	// revokes their tokens.
 	RevokeFamilies(ctx context.Context, orgID, subjectID string, at time.Time, reason RevokeReason) (int64, error)
-	// InvalidateAuthCodes marks the unconsumed codes of an org (and
-	// subject, when set) consumed, so a code issued before an offboarding
+	// InvalidateAuthCodes marks the unconsumed, unexpired codes of an org
+	// (and subject, when set) consumed, so a code issued before an offboarding
 	// cannot start a grant after it.
 	InvalidateAuthCodes(ctx context.Context, orgID, subjectID string, at time.Time) (int64, error)
 }

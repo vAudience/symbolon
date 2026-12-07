@@ -18,7 +18,16 @@ import (
 // the spec.
 const (
 	DefaultAuthCodeLifetime = time.Minute
+	MinAuthCodeLifetime     = time.Second
 	MaxAuthCodeLifetime     = 10 * time.Minute
+	// MinFamilyLifetime bounds OAuthConfig.FamilyLifetime from below.
+	MinFamilyLifetime = time.Minute
+	// DefaultAccessLifetime and DefaultRefreshLifetime apply when
+	// Config.KindLifetimes names no lifetime for the kind (capped by
+	// MaxLifetime): a bearer access token is short-lived unless the host
+	// says otherwise, never MaxLifetime (the PAT bound) by accident.
+	DefaultAccessLifetime  = time.Hour
+	DefaultRefreshLifetime = 30 * 24 * time.Hour
 	// DefaultFamilyLifetime caps a consented grant: however often its
 	// refresh token rotates, no token of it outlives this.
 	DefaultFamilyLifetime = 90 * 24 * time.Hour
@@ -73,10 +82,11 @@ const (
 
 // OAuthConfig configures the authorization code grant. Zero values take
 // the defaults; a negative RefreshReuseLeeway means none (every reuse of a
-// rotated token revokes the grant). The access token's lifetime is the KindAccess lifetime
-// (Config.KindLifetimes, else MaxLifetime); the refresh token's is the
-// KindRefresh lifetime, an idle limit renewed by each rotation and capped
-// by the family's.
+// rotated token revokes the grant). The access token's lifetime is the
+// KindAccess lifetime (Config.KindLifetimes, else DefaultAccessLifetime);
+// the refresh token's is the KindRefresh lifetime (else
+// DefaultRefreshLifetime), an idle limit renewed by each rotation; both
+// are capped by MaxLifetime and the family's expiry.
 type OAuthConfig struct {
 	CodeLifetime          time.Duration
 	FamilyLifetime        time.Duration
@@ -100,7 +110,7 @@ func (o *OAuthConfig) normalise() error {
 	if o.MaxFamiliesPerSubject == 0 {
 		o.MaxFamiliesPerSubject = DefaultMaxFamiliesPerSubject
 	}
-	if o.CodeLifetime < time.Second || o.CodeLifetime > MaxAuthCodeLifetime || o.FamilyLifetime < time.Minute ||
+	if o.CodeLifetime < MinAuthCodeLifetime || o.CodeLifetime > MaxAuthCodeLifetime || o.FamilyLifetime < MinFamilyLifetime ||
 		o.RefreshReuseLeeway > MaxRefreshReuseLeeway || o.MaxFamiliesPerSubject < 1 ||
 		o.MaxFamiliesPerSubject > MaxFamiliesPerSubjectLimit {
 		return invalidConfig(cfgOAuth)
@@ -462,25 +472,27 @@ func (s *Service) mintFamily(ctx context.Context, tx StoreTx, otx OAuthStoreTx, 
 		}
 		return TokenPair{}, err
 	}
-	return s.mintPair(ctx, tx, fam, scopes, accessPrefix, refreshPrefix, now)
+	return s.mintPair(ctx, tx, fam, scopes, scopes, accessPrefix, refreshPrefix, now)
 }
 
-// mintPair inserts a new access and refresh token of a family.
-func (s *Service) mintPair(ctx context.Context, tx StoreTx, fam FamilyRecord, scopes Scopes,
+// mintPair inserts a new access and refresh token of a family. The access
+// token may carry fewer scopes than the refresh token (RFC 6749 §6: a
+// refresh may narrow the access token, never the refresh token).
+func (s *Service) mintPair(ctx context.Context, tx StoreTx, fam FamilyRecord, accessScopes, refreshScopes Scopes,
 	accessPrefix, refreshPrefix string, now time.Time) (TokenPair, error) {
 	base := Record{
 		HashAlg: HashAlgSHA256, Name: fam.Name, SubjectType: fam.SubjectType, SubjectID: fam.SubjectID,
 		OrgID: fam.OrgID, CreatedBy: fam.CreatedBy, ClientID: fam.ClientID, Resource: fam.Resource,
-		FamilyID: fam.ID, Scopes: scopes.String(), CreatedAt: now,
+		FamilyID: fam.ID, CreatedAt: now,
 	}
 	pair := TokenPair{GrantID: FamilyIDPrefix + fam.ID}
 	for i, k := range []Kind{KindAccess, KindRefresh} {
-		prefix := accessPrefix
+		prefix, scopes := accessPrefix, accessScopes
 		if k == KindRefresh {
-			prefix = refreshPrefix
+			prefix, scopes = refreshPrefix, refreshScopes
 		}
 		rec := base
-		rec.Kind, rec.Prefix = k, prefix
+		rec.Kind, rec.Prefix, rec.Scopes = k, prefix, scopes.String()
 		rec.ExpiresAt = now.Add(s.maxLifetime(k))
 		if rec.ExpiresAt.After(fam.ExpiresAt) {
 			rec.ExpiresAt = fam.ExpiresAt
@@ -587,6 +599,27 @@ func (s *Service) RefreshTokens(ctx context.Context, req RefreshRequest) (TokenP
 				}
 				return err
 			}
+			// The scopes are decided from the presented token alone, before
+			// anything is written: a refused refresh writes nothing.
+			stored, ok := parseStoredScopes(old.Scopes)
+			if !ok {
+				return errCorruptRow
+			}
+			held := stored.intersect(s.allowed)
+			if len(held) == 0 {
+				outcome = ErrInvalidGrant
+				return nil
+			}
+			access := held
+			if len(want) > 0 {
+				for _, sc := range want {
+					if !held.Has(sc) {
+						outcome = ErrInvalidScope
+						return nil
+					}
+				}
+				access = want
+			}
 			// The family row is the refresh's first lock (the global order
 			// is codes, families, tokens), and the guard refuses a grant
 			// revoked or expired meanwhile.
@@ -602,25 +635,7 @@ func (s *Service) RefreshTokens(ctx context.Context, req RefreshRequest) (TokenP
 			if err != nil {
 				return err // the row just touched exists
 			}
-			stored, ok := parseStoredScopes(old.Scopes)
-			if !ok {
-				return errCorruptRow
-			}
-			scopes := stored.intersect(s.allowed)
-			if len(want) > 0 {
-				for _, sc := range want {
-					if !scopes.Has(sc) {
-						outcome = ErrInvalidScope
-						return nil
-					}
-				}
-				scopes = want
-			}
-			if len(scopes) == 0 {
-				outcome = ErrInvalidGrant
-				return nil
-			}
-			pair, err := s.mintPair(ctx, tx, fam, scopes, accessPrefix, refreshPrefix, now)
+			pair, err := s.mintPair(ctx, tx, fam, access, held, accessPrefix, refreshPrefix, now)
 			if err != nil {
 				return err
 			}
@@ -636,11 +651,14 @@ func (s *Service) RefreshTokens(ctx context.Context, req RefreshRequest) (TokenP
 			if n != 1 {
 				return errRefreshRaced
 			}
+			if _, err := otx.PruneFamilyTokens(ctx, fam.ID, now); err != nil {
+				return err
+			}
 			out = pair
 			return s.emit(ctx, tx, Event{
 				Type: EventRefreshed, TokenID: TokenIDPrefix + old.ID, Kind: KindRefresh, OrgID: old.OrgID,
 				SubjectType: old.SubjectType, SubjectID: old.SubjectID, Actor: old.SubjectID,
-				ReplacedBy: pair.Refresh.Token.ID, FamilyID: pair.GrantID, ClientID: old.ClientID, Scopes: scopes,
+				ReplacedBy: pair.Refresh.Token.ID, FamilyID: pair.GrantID, ClientID: old.ClientID, Scopes: access,
 				AccessTokenID: pair.Access.Token.ID, RefreshTokenID: pair.Refresh.Token.ID,
 			})
 		})
@@ -670,7 +688,8 @@ func (s *Service) RefreshTokens(ctx context.Context, req RefreshRequest) (TokenP
 // is a reuse and revokes its family.
 func (s *Service) refreshRefusal(ctx context.Context, tx StoreTx, otx OAuthStoreTx, old Record, now time.Time) (bool, error) {
 	if old.RevokedAt != nil {
-		if RevokeReason(old.RevokedReason) == ReasonRotated && now.Sub(*old.RevokedAt) > s.cfg.OAuth.RefreshReuseLeeway {
+		// At the leeway itself it is a reuse: with no leeway, every one is.
+		if RevokeReason(old.RevokedReason) == ReasonRotated && now.Sub(*old.RevokedAt) >= s.cfg.OAuth.RefreshReuseLeeway {
 			_, err := s.revokeFamily(ctx, tx, otx, old.FamilyID, ReasonReplayed, "", now)
 			return true, err
 		}
@@ -738,7 +757,6 @@ func (s *Service) RevokeOAuthToken(ctx context.Context, req RevokeOAuthTokenRequ
 	if _, _, _, _, err := s.oauthReady(); err != nil {
 		return err
 	}
-	clientID := req.ClientID
 	pt, ok := s.formats.parse(req.Token)
 	if !ok || (pt.kind != KindAccess && pt.kind != KindRefresh) {
 		return nil
@@ -750,7 +768,11 @@ func (s *Service) RevokeOAuthToken(ctx context.Context, req RevokeOAuthTokenRequ
 	case err != nil:
 		return s.writeErr(ctx, err)
 	}
-	if matched, err := tokenMatches(rec, pt); err != nil || !matched || rec.ClientID != clientID || rec.FamilyID == "" {
+	matched, err := tokenMatches(rec, pt)
+	if err != nil {
+		return ErrUnavailable // a corrupt row, as everywhere else
+	}
+	if !matched || rec.ClientID != req.ClientID || rec.FamilyID == "" {
 		return nil
 	}
 	now := s.now()
@@ -759,8 +781,8 @@ func (s *Service) RevokeOAuthToken(ctx context.Context, req RevokeOAuthTokenRequ
 		if err != nil {
 			return err
 		}
-		// The client acts for the subject that consented; the event's actor
-		// is the client, not the subject.
+		// The events' Actor is empty: the client acted, not a subject (its
+		// id is in ClientID).
 		if pt.kind == KindRefresh {
 			_, err := s.revokeFamily(ctx, tx, otx, rec.FamilyID, ReasonUser, "", now)
 			return err

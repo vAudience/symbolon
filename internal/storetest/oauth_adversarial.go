@@ -32,6 +32,11 @@ func runOAuthAdversarial(t *testing.T, open func(t *testing.T) Harness) {
 	t.Run("OAuthListGrantsIsBounded", func(t *testing.T) { testOAuthListGrantsBounded(t, open(t)) })
 	t.Run("OAuthCanceledContext", func(t *testing.T) { testOAuthCanceled(t, open(t)) })
 	t.Run("OAuthCorruptRowsAreAnOutage", func(t *testing.T) { testOAuthCorruptRows(t, open(t)) })
+	t.Run("OAuthExchangeRacesOffboarding", func(t *testing.T) { testOAuthExchangeRacesOffboarding(t, open(t)) })
+	t.Run("OAuthPurgeRacesRevocation", func(t *testing.T) { testOAuthPurgeRacesRevocation(t, open(t)) })
+	t.Run("OAuthRefreshPrunesDeadRows", func(t *testing.T) { testOAuthPrune(t, open(t)) })
+	t.Run("OAuthExpiredGrantIsLeftToThePurge", func(t *testing.T) { testOAuthExpiredGrantRevoke(t, open(t)) })
+	t.Run("OAuthDefaultLifetimes", func(t *testing.T) { testOAuthDefaultLifetimes(t, open(t)) })
 }
 
 func recordingKit(t *testing.T, h Harness) (Kit, *[]symbolon.Event) {
@@ -354,4 +359,159 @@ func testOAuthCorruptRows(t *testing.T, h Harness) {
 	exec(`UPDATE symbolon_tokens SET scopes = $1 WHERE id = $2`, "!! not scopes", bareID(p3.Refresh.Token.ID))
 	_, err = k.refresh(p3.Refresh.Secret.Reveal())
 	require.ErrorIs(t, err, symbolon.ErrUnavailable, "corrupt token scopes")
+
+	p4 := k.exchange(t)
+	exec(`UPDATE symbolon_tokens SET hash_alg = $1 WHERE id = $2`, 99, bareID(p4.Refresh.Token.ID))
+	err = k.Service.RevokeOAuthToken(ctx, symbolon.RevokeOAuthTokenRequest{Token: p4.Refresh.Secret.Reveal(), ClientID: ClientMCP})
+	require.ErrorIs(t, err, symbolon.ErrUnavailable, "a corrupt row is an outage for revocation too")
+}
+
+// testOAuthExchangeRacesOffboarding: exchanges racing RevokeAll never
+// leave a live grant behind (RevokeAll invalidates codes before it reads
+// the families, so an exchange holding its code finishes first).
+func testOAuthExchangeRacesOffboarding(t *testing.T, h Harness) {
+	k := OAuthKit(t, h, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), raceDeadline)
+	defer cancel()
+	for range 6 {
+		codes := make([]symbolon.AuthCode, 4)
+		for i := range codes {
+			codes[i] = k.IssueCode(t, nil)
+		}
+		var (
+			wg     sync.WaitGroup
+			mu     sync.Mutex
+			minted []symbolon.TokenPair
+		)
+		for _, c := range codes {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				p, err := k.Service.ExchangeAuthCode(ctx, ExchangeReq(c))
+				if err != nil {
+					if !errors.Is(err, symbolon.ErrInvalidGrant) {
+						t.Errorf("exchange: %v", err)
+					}
+					return
+				}
+				mu.Lock()
+				minted = append(minted, p)
+				mu.Unlock()
+			}()
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := k.Service.RevokeAll(ctx, symbolon.RevokeAllRequest{OrgID: OrgA, SubjectID: UserA, Reason: symbolon.ReasonOffboarded}); err != nil {
+				t.Errorf("revoke all: %v", err)
+			}
+		}()
+		wg.Wait()
+		require.NoError(t, ctx.Err(), "no deadlock")
+		for _, p := range minted {
+			require.ErrorIs(t, k.verifyAccess(p.Access.Secret.Reveal()), symbolon.ErrInvalid)
+		}
+		grants, err := k.Service.ListGrants(ctx, OrgA, UserA)
+		require.NoError(t, err)
+		require.Empty(t, grants, "no ghost grant")
+	}
+}
+
+// testOAuthPurgeRacesRevocation: the purge and the revocations share no
+// row (revocations skip expired grants and codes), so running them on
+// expired grants at once never deadlocks.
+func testOAuthPurgeRacesRevocation(t *testing.T, h Harness) {
+	k := OAuthKit(t, h, func(c *symbolon.Config) { c.OAuth.FamilyLifetime = time.Hour })
+	ctx, cancel := context.WithTimeout(context.Background(), raceDeadline)
+	defer cancel()
+	for range 6 {
+		var pairs []symbolon.TokenPair
+		for range 4 {
+			pairs = append(pairs, k.exchange(t))
+		}
+		k.IssueCode(t, nil) // an unconsumed code that expires too
+		k.Clock.Advance(2 * time.Hour)
+		var wg sync.WaitGroup
+		// A revocation that finds its grant already purged is ErrNotFound:
+		// a fine outcome; anything else (a deadlock is ErrUnavailable) not.
+		run := func(name string, fn func() error) {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if err := fn(); err != nil && !errors.Is(err, symbolon.ErrNotFound) {
+					t.Errorf("%s: %v", name, err)
+				}
+			}()
+		}
+		run("purge", func() error { _, err := k.Service.PurgeOAuth(ctx, k.Clock.Now(), 100); return err })
+		run("revoke all", func() error {
+			_, err := k.Service.RevokeAll(ctx, symbolon.RevokeAllRequest{OrgID: OrgA, SubjectID: UserA, Reason: symbolon.ReasonOffboarded})
+			return err
+		})
+		for _, p := range pairs {
+			run("revoke grant", func() error {
+				return k.Service.RevokeGrant(ctx, symbolon.RevokeGrantRequest{OrgID: OrgA, SubjectID: UserA, GrantID: p.GrantID, Reason: symbolon.ReasonUser})
+			})
+			run("revoke token", func() error {
+				return k.Service.Revoke(ctx, symbolon.RevokeRequest{OrgID: OrgA, TokenID: p.Access.Token.ID, Reason: symbolon.ReasonAdmin})
+			})
+		}
+		wg.Wait()
+		require.NoError(t, ctx.Err(), "no deadlock")
+	}
+}
+
+func testOAuthPrune(t *testing.T, h Harness) {
+	k := OAuthKit(t, h, nil) // access 1 h, refresh 24 h
+	ctx := context.Background()
+	other := k.exchange(t)
+	p0 := k.exchange(t)
+	gone := func(id, why string) {
+		t.Helper()
+		_, err := k.Store.Get(ctx, bareID(id))
+		require.ErrorIs(t, err, symbolon.ErrNotFound, why)
+	}
+	kept := func(id, why string) {
+		t.Helper()
+		_, err := k.Store.Get(ctx, bareID(id))
+		require.NoError(t, err, why)
+	}
+
+	k.Clock.Advance(2 * time.Hour)
+	p1, err := k.refresh(p0.Refresh.Secret.Reveal())
+	require.NoError(t, err)
+	gone(p0.Access.Token.ID, "an expired access token is pruned")
+	kept(p0.Refresh.Token.ID, "a rotated refresh token is kept while it could be reused")
+
+	k.Clock.Advance(23 * time.Hour)
+	_, err = k.refresh(p1.Refresh.Secret.Reveal())
+	require.NoError(t, err)
+	gone(p1.Access.Token.ID, "an expired access token is pruned")
+	gone(p0.Refresh.Token.ID, "a rotated refresh token past its own expiry is pruned")
+	kept(p1.Refresh.Token.ID, "the just-rotated refresh token stays")
+	kept(other.Access.Token.ID, "another grant's rows are untouched")
+	_, err = k.refresh(p0.Refresh.Secret.Reveal())
+	require.ErrorIs(t, err, symbolon.ErrInvalidGrant, "a pruned token is unknown")
+}
+
+func testOAuthExpiredGrantRevoke(t *testing.T, h Harness) {
+	k, events := recordingKit(t, h)
+	ctx := context.Background()
+	pair := k.exchange(t)
+	k.Clock.Advance(symbolon.DefaultFamilyLifetime)
+	before := len(*events)
+	require.NoError(t, k.Service.RevokeGrant(ctx, symbolon.RevokeGrantRequest{OrgID: OrgA, SubjectID: UserA, GrantID: pair.GrantID, Reason: symbolon.ReasonUser}))
+	assert.Len(t, *events, before, "an expired grant is not revoked again: it ended, and the purge owns it")
+	n, err := k.Service.PurgeOAuth(ctx, k.Clock.Now().Add(time.Second), 10)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), n.Grants)
+}
+
+// testOAuthDefaultLifetimes: without KindLifetimes an access token lives
+// DefaultAccessLifetime, never MaxLifetime (the PAT bound).
+func testOAuthDefaultLifetimes(t *testing.T, h Harness) {
+	k := NewKit(t, h, nil)
+	pair := k.exchange(t)
+	assert.Equal(t, k.Clock.Now().Add(symbolon.DefaultAccessLifetime), pair.Access.Token.ExpiresAt)
+	assert.Equal(t, k.Clock.Now().Add(symbolon.DefaultRefreshLifetime), pair.Refresh.Token.ExpiresAt)
 }

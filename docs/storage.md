@@ -61,7 +61,10 @@ The OAuth writes lock rows in one global order, **codes, then families, then tok
 exchange consumes its code before it inserts the grant, a refresh touches its family (a guarded
 `UPDATE` that refuses a revoked or expired grant) before it inserts or retires tokens, a grant
 revocation marks the family before its tokens, and `RevokeAll` invalidates codes, then marks
-families, then revokes tokens. On PostgreSQL this order is what keeps a refresh racing a
+families, then revokes tokens. Revocations skip expired families, codes and (in `RevokeAll`) tokens; `PurgeOAuth` deletes
+only expired ones, family row before its tokens, codes last, so the two never wait on each other.
+`symbolon_auth_codes_subject`, a partial index on unconsumed codes, keeps `RevokeAll`'s code step
+off a full scan. On PostgreSQL this order is what keeps a refresh racing a
 revocation from deadlocking, and what guarantees no token minted by that refresh outlives it.
 
 `symbolon_tokens` already had every column the device flow and the OAuth authorization server will need:

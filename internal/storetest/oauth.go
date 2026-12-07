@@ -519,13 +519,33 @@ func testOAuthRefreshScopesAndClient(t *testing.T, h Harness) {
 	require.NoError(t, err, "none of the refused attempts rotated or revoked anything")
 	assert.Equal(t, symbolon.Scopes{ScopeRead}, next.Access.Token.Scopes)
 
-	// Narrowing sticks: the narrowed refresh token cannot widen again.
+	// Narrowing applies to the access token only (RFC 6749 §6): the new
+	// refresh token keeps the presented one's scopes, so a later refresh
+	// may ask for the rest again.
 	wide, err := k.Service.ExchangeAuthCode(ctx, ExchangeReq(k.IssueCode(t, nil)))
 	require.NoError(t, err)
 	narrow, err := k.Service.RefreshTokens(ctx, symbolon.RefreshRequest{Token: wide.Refresh.Secret.Reveal(), ClientID: ClientMCP, Scopes: []symbolon.Scope{ScopeRead}})
 	require.NoError(t, err)
-	_, err = k.Service.RefreshTokens(ctx, symbolon.RefreshRequest{Token: narrow.Refresh.Secret.Reveal(), ClientID: ClientMCP, Scopes: []symbolon.Scope{ScopeWrite}})
+	assert.Equal(t, symbolon.Scopes{ScopeRead}, narrow.Access.Token.Scopes)
+	assert.Equal(t, symbolon.Scopes{ScopeRead, ScopeWrite}, narrow.Refresh.Token.Scopes)
+	again, err := k.Service.RefreshTokens(ctx, symbolon.RefreshRequest{Token: narrow.Refresh.Secret.Reveal(), ClientID: ClientMCP, Scopes: []symbolon.Scope{ScopeWrite}})
+	require.NoError(t, err)
+	assert.Equal(t, symbolon.Scopes{ScopeWrite}, again.Access.Token.Scopes)
+
+	// A refused refresh writes nothing: not even the grant's last refresh.
+	fresh, err := k.Service.ExchangeAuthCode(ctx, ExchangeReq(k.IssueCode(t, func(r *symbolon.AuthCodeRequest) {
+		r.Scopes = []symbolon.Scope{ScopeRead}
+	})))
+	require.NoError(t, err)
+	_, err = k.Service.RefreshTokens(ctx, symbolon.RefreshRequest{Token: fresh.Refresh.Secret.Reveal(), ClientID: ClientMCP, Scopes: []symbolon.Scope{ScopeWrite}})
 	require.ErrorIs(t, err, symbolon.ErrInvalidScope)
+	grants, err := k.Service.ListGrants(ctx, OrgA, UserA)
+	require.NoError(t, err)
+	for _, g := range grants {
+		if g.ID == fresh.GrantID {
+			assert.Nil(t, g.LastRefreshedAt, "the refused refresh touched nothing")
+		}
+	}
 }
 
 func testOAuthGrantCap(t *testing.T, h Harness) {

@@ -44,4 +44,6 @@ CREATE TABLE symbolon_auth_codes (
     consumed_at    TEXT
 );
 CREATE INDEX symbolon_auth_codes_expires ON symbolon_auth_codes (expires_at);
+-- RevokeAll invalidates a subject's pending codes.
+CREATE INDEX symbolon_auth_codes_subject ON symbolon_auth_codes (org_id, subject_id) WHERE consumed_at IS NULL;
 CREATE INDEX symbolon_tokens_family ON symbolon_tokens (family_id) WHERE family_id IS NOT NULL;

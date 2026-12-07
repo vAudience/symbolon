@@ -104,8 +104,10 @@ const (
 	// EventRefreshed a rotation (TokenID the retired refresh token,
 	// ReplacedBy and RefreshTokenID the new one, AccessTokenID the new
 	// access token); EventFamilyRevoked a grant that ended, with every token
-	// (Count): by the subject, the client (RFC 7009), the host, offboarding
-	// or a replay (ReasonReplayed, with an empty Actor: nobody chose it).
+	// (Count): by the subject, the client (RFC 7009, empty Actor), the host
+	// or a replay (ReasonReplayed, empty Actor: nobody chose it).
+	// Offboarding (RevokeAll) reports only EventRevokedAll, whose Count
+	// includes the grants' tokens.
 	EventCodeIssued    EventType = "code_issued"
 	EventCodeExchanged EventType = "code_exchanged"
 	EventRefreshed     EventType = "refreshed"

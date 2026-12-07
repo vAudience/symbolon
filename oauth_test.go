@@ -139,7 +139,7 @@ func TestOAuth_NegativeLeewayMeansNone(t *testing.T) {
 	require.NoError(t, err)
 	next, err := k.Service.RefreshTokens(ctx, symbolon.RefreshRequest{Token: pair.Refresh.Secret.Reveal(), ClientID: storetest.ClientMCP})
 	require.NoError(t, err)
-	k.Clock.Advance(time.Second)
+	// At the same instant: with no leeway even that is a reuse.
 	_, err = k.Service.RefreshTokens(ctx, symbolon.RefreshRequest{Token: pair.Refresh.Secret.Reveal(), ClientID: storetest.ClientMCP})
 	require.ErrorIs(t, err, symbolon.ErrInvalidGrant)
 	_, err = k.Service.RefreshTokens(ctx, symbolon.RefreshRequest{Token: next.Refresh.Secret.Reveal(), ClientID: storetest.ClientMCP})
@@ -187,6 +187,9 @@ type racyStore struct {
 	*sqlstore.Store
 	consumeLost bool
 	revokeLost  int
+	// staleCode shows a consumed code as unconsumed inside the write
+	// transaction: the guarded consume then loses for real.
+	staleCode bool
 }
 
 // fullTx is what sqlstore's transactions implement.
@@ -206,6 +209,14 @@ func (s *racyStore) Write(ctx context.Context, fn func(ctx context.Context, tx s
 	})
 }
 
+func (t racyTx) GetAuthCode(ctx context.Context, id string) (symbolon.AuthCodeRecord, error) {
+	c, err := t.fullTx.GetAuthCode(ctx, id)
+	if t.s.staleCode {
+		c.ConsumedAt = nil
+	}
+	return c, err
+}
+
 func (t racyTx) ConsumeAuthCode(ctx context.Context, id string, at time.Time) (int64, error) {
 	if t.s.consumeLost {
 		return 0, nil
@@ -222,11 +233,18 @@ func (t racyTx) Revoke(ctx context.Context, q symbolon.RevokeQuery) (int64, erro
 }
 
 func TestOAuth_LoserPaths(t *testing.T) {
-	var racy *racyStore
+	var (
+		racy   *racyStore
+		events []symbolon.Event
+	)
 	k, _ := kit(t, func(c *symbolon.Config) {
 		racy = &racyStore{Store: c.Store.(*sqlstore.Store)}
 		c.Store = racy
 		c.KindLifetimes = map[symbolon.Kind]time.Duration{symbolon.KindAccess: time.Hour, symbolon.KindRefresh: 24 * time.Hour}
+		c.OnEvent = func(_ context.Context, _ symbolon.Executor, e symbolon.Event) error {
+			events = append(events, e)
+			return nil
+		}
 	})
 	ctx := context.Background()
 	pair, err := k.Service.ExchangeAuthCode(ctx, storetest.ExchangeReq(k.IssueCode(t, nil)))
@@ -251,8 +269,23 @@ func TestOAuth_LoserPaths(t *testing.T) {
 	_, err = k.Service.ExchangeAuthCode(ctx, storetest.ExchangeReq(code))
 	require.ErrorIs(t, err, symbolon.ErrInvalidGrant)
 	racy.consumeLost = false
-	_, err = k.Service.ExchangeAuthCode(ctx, storetest.ExchangeReq(code))
+	won, err := k.Service.ExchangeAuthCode(ctx, storetest.ExchangeReq(code))
 	require.NoError(t, err, "the lost consume wrote nothing")
+
+	// The loser of a real race: its read saw the code unconsumed, the
+	// guarded consume found it taken. That is a replay: the winner's grant
+	// ends.
+	racy.staleCode = true
+	_, err = k.Service.ExchangeAuthCode(ctx, storetest.ExchangeReq(code))
+	require.ErrorIs(t, err, symbolon.ErrInvalidGrant)
+	racy.staleCode = false
+	_, err = k.Service.Verify(ctx, won.Access.Secret.Reveal(),
+		symbolon.VerifyRequest{AcceptKinds: []symbolon.Kind{symbolon.KindAccess}, Audience: storetest.ResourceMCP})
+	require.ErrorIs(t, err, symbolon.ErrInvalid, "the loser's replay ended the winner's grant")
+	last := events[len(events)-1]
+	assert.Equal(t, symbolon.EventFamilyRevoked, last.Type)
+	assert.Equal(t, symbolon.ReasonReplayed, last.Reason)
+	assert.Equal(t, won.GrantID, last.FamilyID)
 }
 
 func TestOAuth_StoreOutage(t *testing.T) {
@@ -293,4 +326,41 @@ func TestOAuth_StoreOutage(t *testing.T) {
 	for name, call := range calls {
 		require.ErrorIs(t, call(), symbolon.ErrUnavailable, name)
 	}
+}
+
+func TestOAuth_ExchangeAndRefreshRetryIDCollisions(t *testing.T) {
+	pattern := bytes.Repeat([]byte{11}, 64)
+	rr := &replayReader{pattern: pattern}
+	k, _ := kit(t, func(c *symbolon.Config) {
+		c.Rand = rr
+		c.KindLifetimes = map[symbolon.Kind]time.Duration{symbolon.KindAccess: time.Hour, symbolon.KindRefresh: 24 * time.Hour}
+	})
+	ctx := context.Background()
+	refresh := func(raw string) (symbolon.TokenPair, error) {
+		return k.Service.RefreshTokens(ctx, symbolon.RefreshRequest{Token: raw, ClientID: storetest.ClientMCP})
+	}
+	code := k.IssueCode(t, nil)
+	// The access and the refresh token draw the same id: the insert
+	// collides, the transaction rolls back and the next attempt redraws.
+	rr.left = 4
+	pair, err := k.Service.ExchangeAuthCode(ctx, storetest.ExchangeReq(code))
+	require.NoError(t, err)
+	assert.NotEqual(t, pair.Access.Token.ID, pair.Refresh.Token.ID)
+	rr.left = 4
+	next, err := refresh(pair.Refresh.Secret.Reveal())
+	require.NoError(t, err)
+
+	// A generator that only repeats is an outage, and the rollbacks left
+	// the code and the refresh token as they were.
+	code2 := k.IssueCode(t, nil)
+	rr.left = 1 << 30
+	_, err = k.Service.ExchangeAuthCode(ctx, storetest.ExchangeReq(code2))
+	require.ErrorIs(t, err, symbolon.ErrUnavailable)
+	_, err = refresh(next.Refresh.Secret.Reveal())
+	require.ErrorIs(t, err, symbolon.ErrUnavailable)
+	rr.left = 0
+	_, err = k.Service.ExchangeAuthCode(ctx, storetest.ExchangeReq(code2))
+	require.NoError(t, err)
+	_, err = refresh(next.Refresh.Secret.Reveal())
+	require.NoError(t, err)
 }

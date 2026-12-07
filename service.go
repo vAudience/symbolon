@@ -591,7 +591,16 @@ func (s *Service) maxLifetime(k Kind) time.Duration {
 	if d, ok := s.cfg.KindLifetimes[k]; ok {
 		return d
 	}
-	return s.cfg.MaxLifetime
+	var def time.Duration
+	switch k {
+	case KindAccess:
+		def = DefaultAccessLifetime
+	case KindRefresh:
+		def = DefaultRefreshLifetime
+	default:
+		return s.cfg.MaxLifetime
+	}
+	return min(def, s.cfg.MaxLifetime)
 }
 
 func tokenOf(r Record) Token {
@@ -679,13 +688,14 @@ func (s *Service) revokeGrantToken(ctx context.Context, tx StoreTx, rec Record, 
 	if err != nil {
 		return err
 	}
-	changed, err := s.revokeFamily(ctx, tx, otx, rec.FamilyID, req.Reason, req.Actor, now)
+	actor := actorOr(req.Actor, rec.SubjectID)
+	changed, err := s.revokeFamily(ctx, tx, otx, rec.FamilyID, req.Reason, actor, now)
 	if err != nil || !changed {
 		return err
 	}
 	return s.emit(ctx, tx, Event{
 		Type: EventRevoked, TokenID: TokenIDPrefix + rec.ID, Kind: rec.Kind, OrgID: rec.OrgID,
-		SubjectType: rec.SubjectType, SubjectID: rec.SubjectID, Actor: req.Actor, Reason: req.Reason,
+		SubjectType: rec.SubjectType, SubjectID: rec.SubjectID, Actor: actor, Reason: req.Reason,
 		FamilyID: FamilyIDPrefix + rec.FamilyID, ClientID: rec.ClientID,
 	})
 }
@@ -716,8 +726,8 @@ type RevokeAllRequest struct {
 	Actor     string
 }
 
-// RevokeAll revokes every unrevoked token selected by req and returns how
-// many it revoked.
+// RevokeAll revokes every unrevoked, unexpired token selected by req and
+// returns how many it revoked.
 func (s *Service) RevokeAll(ctx context.Context, req RevokeAllRequest) (int64, error) {
 	if err := s.checkManage(req.OrgID, req.SubjectID, req.Actor); err != nil {
 		return 0, err
@@ -742,7 +752,9 @@ func (s *Service) RevokeAll(ctx context.Context, req RevokeAllRequest) (int64, e
 			}
 		}
 		var err error
-		n, err = tx.Revoke(ctx, RevokeQuery{OrgID: req.OrgID, SubjectID: req.SubjectID, At: now, Reason: req.Reason})
+		// Expired tokens are skipped: they authenticate nothing, and the
+		// purge deletes them (in an order RevokeAll's scan cannot match).
+		n, err = tx.Revoke(ctx, RevokeQuery{OrgID: req.OrgID, SubjectID: req.SubjectID, At: now, Reason: req.Reason, NotExpiredAt: &now})
 		if err != nil {
 			return err
 		}

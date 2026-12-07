@@ -21,7 +21,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - a cap on live grants per subject (`ErrTooManyGrants`, at most 200)
   - `Config.CheckSubject` also runs before an exchange and before a refresh
   - one global lock order (codes, families, tokens): a refresh racing a revocation neither
-    deadlocks nor leaves a live token (race tests on both dialects)
+    deadlocks nor leaves a live token; revocations skip expired grants and codes, so the purge
+    never deadlocks with them (race tests on both dialects)
+  - a refresh narrows only the access token (RFC 6749 §6), writes nothing when refused, and
+    prunes its grant's dead rows
 - `VerifyRequest.Audience` and `middleware.Options.Audience`: a resource-bound token verifies only
   where its audience is named exactly, and a named audience accepts only tokens bound to it
   (`OutcomeAudienceRefused`).
@@ -40,8 +43,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `Issue` refuses `refresh` and `code`.
 - **Breaking:** `Issue` refuses a `Resource` on any kind but `access`; a resource with a bare
   `#` is refused.
+- **Breaking:** a token with a `Resource` verifies only where `VerifyRequest.Audience` names it:
+  tokens issued by 0.3.0 with a resource stop verifying on routes that name no audience.
+- **Breaking:** without a `Config.KindLifetimes` entry, `access` tokens live at most
+  `DefaultAccessLifetime` (1 h) and `refresh` tokens `DefaultRefreshLifetime` (30 days), not
+  `MaxLifetime`.
 - `Revoke` of any token of a grant revokes the grant, even a token already revoked (a rotated
-  refresh token); `RevokeAll` invalidates the subject's unconsumed codes and revokes its grants;
+  refresh token); `RevokeAll` invalidates the subject's unconsumed codes and revokes its grants,
+  and now skips tokens that already expired (they authenticate nothing; `Count` no longer
+  includes them);
   `Rotate` refuses grant tokens.
 - Migration 3's index on `symbolon_tokens.family_id` blocks writes to that table on PostgreSQL
   while it builds ([docs/storage.md](docs/storage.md)).
