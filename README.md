@@ -73,7 +73,7 @@ read, whether it exists or not.
 | `LastUsedInterval`      | how often last-used is written for a busy token. Default 1 minute.                                       |
 | `RecordIP`              | stores the client address with last-used. Off by default, because an address is personal data.          |
 | `ValidateOwner`         | accepts org, subject and actor ids. The default accepts a lowercase UUID v4 or a prefixed NanoID.       |
-| `CheckSubject`          | called on every successful Verify; refuse principals whose user left the org.                            |
+| `CheckSubject`          | called on every successful Verify, and before an OAuth code exchange or refresh; refuse principals whose user left the org. |
 | `OnEvent`               | called inside the write transaction of Issue, Revoke, RevokeAll, Rotate, the device decisions and exchange, and every OAuth change, with its `Executor`. Write your audit row here; an error rolls the change back. |
 | `Observer`              | receives every Verify outcome. symbolon never logs.                                                      |
 | `Clock`                 | the time source; default `time.Now`.                                                                     |

@@ -16,24 +16,35 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     refreshes, and reuse after it revokes the whole grant; scopes may only narrow; the subject
     check runs at refresh
   - grants (token families) with an absolute lifetime (default 90 days), `ListGrants`,
-    `RevokeGrant`, `RevokeOAuthToken` (RFC 7009) and `PurgeOAuth`
-  - a cap on live grants per subject (`ErrTooManyGrants`)
+    `RevokeGrant`, `RevokeOAuthToken` (RFC 7009) and `PurgeOAuth` (batched; a consumed code
+    stays while its grant exists, so a late replay still ends the grant)
+  - a cap on live grants per subject (`ErrTooManyGrants`, at most 200)
+  - `Config.CheckSubject` also runs before an exchange and before a refresh
+  - one global lock order (codes, families, tokens): a refresh racing a revocation neither
+    deadlocks nor leaves a live token (race tests on both dialects)
 - `VerifyRequest.Audience` and `middleware.Options.Audience`: a resource-bound token verifies only
   where its audience is named exactly, and a named audience accepts only tokens bound to it
   (`OutcomeAudienceRefused`).
 - The `code` kind (`KindAuthCode`); `Config.OAuth`; `ErrInvalidScope`, `ErrTooManyGrants`;
   `ReasonReplayed`; events `code_issued`, `code_exchanged`, `refreshed`, `family_revoked`; `Event`
-  gains `FamilyID`.
+  gains `FamilyID`, `CodeID`, `AccessTokenID` and `RefreshTokenID`.
 - `OAuthStore`/`OAuthStoreTx` and their sqlstore implementation. Migration 3 adds
   `symbolon_token_families`, `symbolon_auth_codes` and an index on `symbolon_tokens.family_id`.
-- Conformance tests on both dialects (concurrent exchange and refresh, replay, reuse inside and
-  after the leeway, lifetime caps, purge, `OnEvent` rollback) and `FuzzPKCE`.
+- Conformance tests on both dialects (concurrent exchange and refresh, refresh racing every kind
+  of revocation, replay, reuse inside and after the leeway, lifetime caps, purge batches, corrupt
+  rows, canceled contexts, `OnEvent` rollback), deterministic loser-path and outage tests, and
+  `FuzzPKCE`.
 
 ### Changed
 - **Breaking:** `refresh`, `code` and `device` tokens never verify, whatever `AcceptKinds` lists;
   `Issue` refuses `refresh` and `code`.
-- `Revoke` of any token of a grant revokes the grant; `RevokeAll` revokes the subject's grants;
+- **Breaking:** `Issue` refuses a `Resource` on any kind but `access`; a resource with a bare
+  `#` is refused.
+- `Revoke` of any token of a grant revokes the grant, even a token already revoked (a rotated
+  refresh token); `RevokeAll` invalidates the subject's unconsumed codes and revokes its grants;
   `Rotate` refuses grant tokens.
+- Migration 3's index on `symbolon_tokens.family_id` blocks writes to that table on PostgreSQL
+  while it builds ([docs/storage.md](docs/storage.md)).
 - `ErrInvalidGrant` reads "invalid grant": it now also covers codes and refresh tokens.
 
 ## [0.3.0] - 2026-12-07 - Device codes bound to their client

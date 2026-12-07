@@ -54,7 +54,15 @@ Migration 3 creates the OAuth tables ([oauth.md](oauth.md)):
   its binding (client, redirect URI, S256 challenge, resource, scopes, subject) and the id of the
   grant its exchange creates
 - `symbolon_tokens_family`, a partial index on `symbolon_tokens.family_id`, behind grant
-  revocation and purge
+  revocation and purge. On PostgreSQL it is a plain `CREATE INDEX`, which blocks writes to
+  `symbolon_tokens` while it builds: on a large table, run the migration in a quiet window.
+
+The OAuth writes lock rows in one global order, **codes, then families, then tokens**: an
+exchange consumes its code before it inserts the grant, a refresh touches its family (a guarded
+`UPDATE` that refuses a revoked or expired grant) before it inserts or retires tokens, a grant
+revocation marks the family before its tokens, and `RevokeAll` invalidates codes, then marks
+families, then revokes tokens. On PostgreSQL this order is what keeps a refresh racing a
+revocation from deadlocking, and what guarantees no token minted by that refresh outlives it.
 
 `symbolon_tokens` already had every column the device flow and the OAuth authorization server will need:
 `client_id`, `resource`, `family_id`, `created_by`. They are nullable, so later releases only add

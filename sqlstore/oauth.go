@@ -51,7 +51,10 @@ WHERE org_id = $1 AND subject_id = $2 AND revoked_at IS NULL AND expires_at > $3
 ORDER BY created_at, id
 LIMIT $4`
 
-	sqlTouchFamily = `UPDATE symbolon_token_families SET last_refreshed_at = $1 WHERE id = $2`
+	// sqlTouchFamily is a refresh's first write: it locks the family row
+	// before any token row, and refuses a revoked or expired family.
+	sqlTouchFamily = `UPDATE symbolon_token_families SET last_refreshed_at = $1
+WHERE id = $2 AND revoked_at IS NULL AND expires_at > $1`
 
 	sqlRevokeFamily = `UPDATE symbolon_token_families SET revoked_at = $1, revoked_reason = $2
 WHERE id = $3 AND revoked_at IS NULL`
@@ -62,13 +65,23 @@ WHERE family_id = $3 AND revoked_at IS NULL`
 	sqlRevokeFamilies = `UPDATE symbolon_token_families SET revoked_at = $1, revoked_reason = $2
 WHERE org_id = $3 AND revoked_at IS NULL AND (CAST($4 AS TEXT) = '' OR subject_id = $4)`
 
-	sqlPurgeAuthCodes = `DELETE FROM symbolon_auth_codes WHERE expires_at < $1`
+	sqlInvalidateAuthCodes = `UPDATE symbolon_auth_codes SET consumed_at = $1
+WHERE org_id = $2 AND consumed_at IS NULL AND (CAST($3 AS TEXT) = '' OR subject_id = $3)`
+
+	sqlExpiredFamilies = `SELECT id FROM symbolon_token_families WHERE expires_at < $1 ORDER BY expires_at, id LIMIT $2`
 
 	//nolint:gosec // G101: a statement on the tokens table, not a credential
-	sqlPurgeFamilyTokens = `DELETE FROM symbolon_tokens WHERE family_id IN (
-    SELECT id FROM symbolon_token_families WHERE expires_at < $1)`
+	sqlPurgeFamilyTokens = `DELETE FROM symbolon_tokens WHERE family_id = $1`
 
-	sqlPurgeFamilies = `DELETE FROM symbolon_token_families WHERE expires_at < $1`
+	sqlPurgeFamily = `DELETE FROM symbolon_token_families WHERE id = $1`
+
+	// A consumed code stays while its family exists: replaying it must
+	// still find the grant to revoke.
+	sqlPurgeAuthCodes = `DELETE FROM symbolon_auth_codes WHERE id IN (
+    SELECT c.id FROM symbolon_auth_codes c
+    WHERE c.expires_at < $1
+      AND (c.consumed_at IS NULL OR NOT EXISTS (SELECT 1 FROM symbolon_token_families f WHERE f.id = c.family_id))
+    ORDER BY c.expires_at, c.id LIMIT $2)`
 )
 
 func scanAuthCode(row rowScanner) (symbolon.AuthCodeRecord, error) {
@@ -136,35 +149,49 @@ func (s *Store) ListFamilies(ctx context.Context, q symbolon.FamilyQuery) ([]sym
 }
 
 // PurgeOAuth implements symbolon.OAuthStore.
-func (s *Store) PurgeOAuth(ctx context.Context, before time.Time) (int64, error) {
-	var total int64
+func (s *Store) PurgeOAuth(ctx context.Context, before time.Time, limit int) (symbolon.OAuthPurged, error) {
+	var out symbolon.OAuthPurged
 	err := s.Write(ctx, func(ctx context.Context, tx symbolon.StoreTx) error {
+		out = symbolon.OAuthPurged{}
 		ex := tx.Executor()
 		at := dbTime(before)
-		res, err := ex.ExecContext(ctx, sqlPurgeAuthCodes, at)
-		if err != nil {
-			return err
-		}
-		codes, err := res.RowsAffected()
+		ids, err := expiredFamilies(ctx, ex, at, limit)
 		if err != nil {
 			return err
 		}
 		// Tokens first: they reference their family by id.
-		if _, err := ex.ExecContext(ctx, sqlPurgeFamilyTokens, at); err != nil {
-			return err
+		for _, id := range ids {
+			if _, err := ex.ExecContext(ctx, sqlPurgeFamilyTokens, id); err != nil {
+				return err
+			}
+			if _, err := ex.ExecContext(ctx, sqlPurgeFamily, id); err != nil {
+				return err
+			}
 		}
-		res, err = ex.ExecContext(ctx, sqlPurgeFamilies, at)
-		if err != nil {
-			return err
-		}
-		fams, err := res.RowsAffected()
-		if err != nil {
-			return err
-		}
-		total = codes + fams
-		return nil
+		out.Grants = int64(len(ids))
+		out.Codes, err = affected(ex.ExecContext(ctx, sqlPurgeAuthCodes, at, limit))
+		return err
 	})
-	return total, err
+	return out, err
+}
+
+// expiredFamilies reads one purge batch of family ids; the rows are closed
+// before the deletes run on the same connection.
+func expiredFamilies(ctx context.Context, ex symbolon.Executor, at any, limit int) ([]string, error) {
+	rows, err := ex.QueryContext(ctx, sqlExpiredFamilies, at, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }
 
 func affected(res sql.Result, err error) (int64, error) {
@@ -216,16 +243,21 @@ func (t storeTx) CountLiveFamilies(ctx context.Context, orgID, subjectID string,
 	return n, err
 }
 
-func (t storeTx) TouchFamily(ctx context.Context, id string, at time.Time) error {
-	_, err := t.ex.ExecContext(ctx, sqlTouchFamily, dbTime(at), id)
-	return err
+func (t storeTx) TouchFamily(ctx context.Context, id string, at time.Time) (int64, error) {
+	return affected(t.ex.ExecContext(ctx, sqlTouchFamily, dbTime(at), id))
 }
 
-func (t storeTx) RevokeFamily(ctx context.Context, id string, at time.Time, reason symbolon.RevokeReason) (int64, error) {
-	if _, err := t.ex.ExecContext(ctx, sqlRevokeFamily, dbTime(at), string(reason), id); err != nil {
-		return 0, err
+func (t storeTx) RevokeFamily(ctx context.Context, id string, at time.Time, reason symbolon.RevokeReason) (bool, int64, error) {
+	fam, err := affected(t.ex.ExecContext(ctx, sqlRevokeFamily, dbTime(at), string(reason), id))
+	if err != nil {
+		return false, 0, err
 	}
-	return affected(t.ex.ExecContext(ctx, sqlRevokeFamilyTokens, dbTime(at), string(reason), id))
+	toks, err := affected(t.ex.ExecContext(ctx, sqlRevokeFamilyTokens, dbTime(at), string(reason), id))
+	return fam == 1, toks, err
+}
+
+func (t storeTx) InvalidateAuthCodes(ctx context.Context, orgID, subjectID string, at time.Time) (int64, error) {
+	return affected(t.ex.ExecContext(ctx, sqlInvalidateAuthCodes, dbTime(at), orgID, subjectID))
 }
 
 func (t storeTx) RevokeFamilies(ctx context.Context, orgID, subjectID string, at time.Time, reason symbolon.RevokeReason) (int64, error) {

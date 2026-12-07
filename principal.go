@@ -98,12 +98,14 @@ const (
 	// device exchanges the approved grant, with GrantID set.
 	EventDeviceApproved EventType = "device_approved"
 	EventDeviceDenied   EventType = "device_denied"
-	// OAuth events. EventCodeIssued reports a consented code (GrantID is
-	// the code, FamilyID the grant it will create); EventCodeExchanged the
-	// first token pair (TokenID is the access token); EventRefreshed a
-	// rotation (TokenID the retired refresh token, ReplacedBy the new one);
-	// EventFamilyRevoked a grant revoked with every token (Count), by the
-	// subject, by RFC 7009 revocation, or for a replay (ReasonReplayed).
+	// OAuth events. EventCodeIssued reports a consented code (CodeID, and
+	// FamilyID the grant it will create); EventCodeExchanged the first
+	// token pair (CodeID, FamilyID, AccessTokenID, RefreshTokenID);
+	// EventRefreshed a rotation (TokenID the retired refresh token,
+	// ReplacedBy and RefreshTokenID the new one, AccessTokenID the new
+	// access token); EventFamilyRevoked a grant that ended, with every token
+	// (Count): by the subject, the client (RFC 7009), the host, offboarding
+	// or a replay (ReasonReplayed, with an empty Actor: nobody chose it).
 	EventCodeIssued    EventType = "code_issued"
 	EventCodeExchanged EventType = "code_exchanged"
 	EventRefreshed     EventType = "refreshed"
@@ -125,8 +127,14 @@ type Event struct {
 	// Count is the number of tokens EventRevokedAll revoked.
 	Count int64
 	// GrantID (dvc_…) is the device grant of a device event, and of the
-	// EventIssued that exchanged it.
+	// EventIssued that exchanged it. OAuth events never set it.
 	GrantID string
+	// CodeID (cod_…) is the authorization code of an OAuth code event.
+	CodeID string
+	// AccessTokenID and RefreshTokenID (tok_…) are the pair an exchange or
+	// a refresh minted.
+	AccessTokenID  string
+	RefreshTokenID string
 	// ClientID is the client of a device or OAuth grant.
 	ClientID string
 	// FamilyID (fam_…) is the OAuth grant of an OAuth event.

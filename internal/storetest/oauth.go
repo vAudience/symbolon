@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"strings"
 	"sync"
@@ -51,6 +52,7 @@ func runOAuth(t *testing.T, open func(t *testing.T) Harness) {
 	t.Run("OAuthOnEventIsAtomic", func(t *testing.T) { testOAuthOnEventAtomic(t, open(t)) })
 	t.Run("OAuthPurge", func(t *testing.T) { testOAuthPurge(t, open(t)) })
 	t.Run("OAuthSubjectCheckAtRefresh", func(t *testing.T) { testOAuthSubjectCheck(t, open(t)) })
+	runOAuthAdversarial(t, open)
 }
 
 // OAuthKit is a Kit with token lifetimes set for the code grant: access 1h,
@@ -273,7 +275,20 @@ func testOAuthLifecycle(t *testing.T, h Harness) {
 		symbolon.EventCodeIssued, symbolon.EventCodeExchanged, symbolon.EventIssued, symbolon.EventRefreshed, symbolon.EventFamilyRevoked,
 	}, types)
 	assert.Equal(t, int64(3), events[4].Count, "the revocation revoked the live access token, the earlier one and the refresh token")
-	assert.Equal(t, pair.GrantID, events[1].FamilyID)
+	assert.Equal(t, UserA, events[4].Actor)
+	issued, exchanged, refreshed := events[0], events[1], events[3]
+	assert.Equal(t, code.ID, issued.CodeID)
+	assert.Equal(t, pair.GrantID, issued.FamilyID, "the code names the grant its exchange creates")
+	assert.Empty(t, issued.GrantID, "GrantID is the device grant's field")
+	assert.Equal(t, code.ID, exchanged.CodeID)
+	assert.Equal(t, pair.GrantID, exchanged.FamilyID)
+	assert.Equal(t, pair.Access.Token.ID, exchanged.AccessTokenID)
+	assert.Equal(t, pair.Refresh.Token.ID, exchanged.RefreshTokenID)
+	assert.Empty(t, exchanged.GrantID)
+	assert.Equal(t, pair.Refresh.Token.ID, refreshed.TokenID, "the retired refresh token")
+	assert.Equal(t, next.Refresh.Token.ID, refreshed.ReplacedBy)
+	assert.Equal(t, next.Refresh.Token.ID, refreshed.RefreshTokenID)
+	assert.Equal(t, next.Access.Token.ID, refreshed.AccessTokenID)
 }
 
 func bareID(tokenID string) string { return strings.TrimPrefix(tokenID, symbolon.TokenIDPrefix) }
@@ -331,7 +346,13 @@ func tokenChecksum(prefix, id, secret string) string {
 }
 
 func testOAuthCodeReplay(t *testing.T, h Harness) {
-	k := OAuthKit(t, h, nil)
+	var events []symbolon.Event
+	k := OAuthKit(t, h, func(c *symbolon.Config) {
+		c.OnEvent = func(_ context.Context, _ symbolon.Executor, e symbolon.Event) error {
+			events = append(events, e)
+			return nil
+		}
+	})
 	ctx := context.Background()
 	code := k.IssueCode(t, nil)
 	pair, err := k.Service.ExchangeAuthCode(ctx, ExchangeReq(code))
@@ -353,6 +374,17 @@ func testOAuthCodeReplay(t *testing.T, h Harness) {
 	tok, err := k.Store.Get(ctx, bareID(pair.Refresh.Token.ID))
 	require.NoError(t, err)
 	assert.Equal(t, string(symbolon.ReasonReplayed), tok.RevokedReason)
+	last := events[len(events)-1]
+	assert.Equal(t, symbolon.EventFamilyRevoked, last.Type)
+	assert.Equal(t, symbolon.ReasonReplayed, last.Reason)
+	assert.Empty(t, last.Actor, "nobody chose a replay revocation")
+	assert.Equal(t, UserA, last.SubjectID)
+
+	// A third replay finds the grant ended and reports nothing more.
+	before := len(events)
+	_, err = k.Service.ExchangeAuthCode(ctx, ExchangeReq(code))
+	require.ErrorIs(t, err, symbolon.ErrInvalidGrant)
+	assert.Len(t, events, before)
 }
 
 func testOAuthExpiredCode(t *testing.T, h Harness) {
@@ -533,19 +565,22 @@ func testOAuthRevocation(t *testing.T, h Harness) {
 
 	// RFC 7009 with an access token: only that token.
 	a := k.exchange(t)
-	require.NoError(t, k.Service.RevokeOAuthToken(ctx, a.Access.Secret.Reveal(), "https://evil.example/c.json"))
+	require.NoError(t, k.Service.RevokeOAuthToken(ctx, symbolon.RevokeOAuthTokenRequest{Token: a.Access.Secret.Reveal(), ClientID: "https://evil.example/c.json"}))
 	require.NoError(t, k.verifyAccess(a.Access.Secret.Reveal()), "another client's revocation is ignored")
-	require.NoError(t, k.Service.RevokeOAuthToken(ctx, a.Access.Secret.Reveal(), ClientMCP))
+	require.NoError(t, k.Service.RevokeOAuthToken(ctx, symbolon.RevokeOAuthTokenRequest{Token: a.Access.Secret.Reveal(), ClientID: ClientMCP}))
 	require.ErrorIs(t, k.verifyAccess(a.Access.Secret.Reveal()), symbolon.ErrInvalid)
+	require.NoError(t, k.Service.RevokeOAuthToken(ctx, symbolon.RevokeOAuthTokenRequest{Token: a.Access.Secret.Reveal(), ClientID: ClientMCP}),
+		"revoking a revoked token succeeds")
 	_, err := k.refresh(a.Refresh.Secret.Reveal())
 	require.NoError(t, err, "revoking the access token keeps the grant")
 
 	// RFC 7009 with a refresh token: the grant.
 	b := k.exchange(t)
-	require.NoError(t, k.Service.RevokeOAuthToken(ctx, b.Refresh.Secret.Reveal(), ClientMCP))
+	require.NoError(t, k.Service.RevokeOAuthToken(ctx, symbolon.RevokeOAuthTokenRequest{Token: b.Refresh.Secret.Reveal(), ClientID: ClientMCP}))
 	require.ErrorIs(t, k.verifyAccess(b.Access.Secret.Reveal()), symbolon.ErrInvalid)
 	for _, junk := range []string{"", "junk", forgeSibling(b.Refresh.Secret.Reveal()), k.Issue(t, nil).Secret.Reveal()} {
-		require.NoError(t, k.Service.RevokeOAuthToken(ctx, junk, ClientMCP), "unknown tokens are ignored")
+		require.NoError(t, k.Service.RevokeOAuthToken(ctx, symbolon.RevokeOAuthTokenRequest{Token: junk, ClientID: ClientMCP}),
+			"unknown tokens are ignored")
 	}
 
 	// The host's Revoke of any family token ends the grant; Rotate refuses.
@@ -602,9 +637,10 @@ func testOAuthPurge(t *testing.T, h Harness) {
 	k.Clock.Advance(3 * time.Hour)
 	live := k.exchange(t)
 
-	n, err := k.Service.PurgeOAuth(ctx, k.Clock.Now())
+	n, err := k.Service.PurgeOAuth(ctx, k.Clock.Now(), 100)
 	require.NoError(t, err)
-	assert.Equal(t, int64(3), n, "two expired codes (one consumed) and one expired grant")
+	assert.Equal(t, symbolon.OAuthPurged{Codes: 2, Grants: 1}, n,
+		"the expired grant, its consumed code (the grant is gone) and the unconsumed expired code")
 	_, err = k.Store.Get(ctx, bareID(old.Refresh.Token.ID))
 	require.ErrorIs(t, err, symbolon.ErrNotFound, "the expired grant's tokens went with it")
 	_, err = k.Store.GetAuthCode(ctx, strings.TrimPrefix(stale.ID, symbolon.AuthCodeIDPrefix))
@@ -612,23 +648,47 @@ func testOAuthPurge(t *testing.T, h Harness) {
 	require.NoError(t, k.verifyAccess(live.Access.Secret.Reveal()), "a live grant is kept")
 	_, err = k.refresh(old.Refresh.Secret.Reveal())
 	require.ErrorIs(t, err, symbolon.ErrInvalidGrant)
+	n, err = k.Service.PurgeOAuth(ctx, k.Clock.Now(), 100)
+	require.NoError(t, err)
+	assert.Equal(t, symbolon.OAuthPurged{}, n, "nothing left to purge")
 }
 
 func testOAuthSubjectCheck(t *testing.T, h Harness) {
-	refuse := false
+	var verdict error
+	var seen []symbolon.Principal
 	k := OAuthKit(t, h, func(c *symbolon.Config) {
-		c.CheckSubject = func(context.Context, symbolon.Principal) error {
-			if refuse {
-				return errors.New("user disabled")
-			}
-			return nil
+		c.CheckSubject = func(_ context.Context, p symbolon.Principal) error {
+			seen = append(seen, p)
+			return verdict
 		}
 	})
-	pair := k.exchange(t)
-	refuse = true
-	_, err := k.refresh(pair.Refresh.Secret.Reveal())
-	require.ErrorIs(t, err, symbolon.ErrInvalidGrant, "a disabled subject cannot refresh")
-	refuse = false
+	ctx := context.Background()
+	code := k.IssueCode(t, nil)
+
+	verdict = errors.New("user disabled")
+	_, err := k.Service.ExchangeAuthCode(ctx, ExchangeReq(code))
+	require.ErrorIs(t, err, symbolon.ErrInvalidGrant, "a subject disabled after consenting cannot start the grant")
+	require.NotEmpty(t, seen)
+	assert.Equal(t, symbolon.KindAuthCode, seen[len(seen)-1].Kind)
+	assert.Equal(t, UserA, seen[len(seen)-1].SubjectID)
+	assert.Equal(t, symbolon.Scopes{ScopeRead, ScopeWrite}, seen[len(seen)-1].Scopes)
+	verdict = fmt.Errorf("directory down: %w", symbolon.ErrUnavailable)
+	_, err = k.Service.ExchangeAuthCode(ctx, ExchangeReq(code))
+	require.ErrorIs(t, err, symbolon.ErrUnavailable, "an outage is not a refusal")
+
+	verdict = nil
+	pair, err := k.Service.ExchangeAuthCode(ctx, ExchangeReq(code))
+	require.NoError(t, err, "the refused exchanges did not consume the code")
+
+	verdict = errors.New("user disabled")
 	_, err = k.refresh(pair.Refresh.Secret.Reveal())
-	require.NoError(t, err, "the refused refresh changed nothing")
+	require.ErrorIs(t, err, symbolon.ErrInvalidGrant, "a disabled subject cannot refresh")
+	assert.Equal(t, symbolon.Scopes{ScopeRead, ScopeWrite}, seen[len(seen)-1].Scopes, "the refresh principal carries its scopes")
+	assert.Equal(t, symbolon.KindRefresh, seen[len(seen)-1].Kind)
+	verdict = fmt.Errorf("directory down: %w", symbolon.ErrUnavailable)
+	_, err = k.refresh(pair.Refresh.Secret.Reveal())
+	require.ErrorIs(t, err, symbolon.ErrUnavailable)
+	verdict = nil
+	_, err = k.refresh(pair.Refresh.Secret.Reveal())
+	require.NoError(t, err, "the refused refreshes changed nothing")
 }

@@ -9,19 +9,19 @@ symbolon returns standard Go errors and never logs. Test them with `errors.Is` a
 |------------------------|-------------------------------------|--------------------------------------------------------------------|
 | `ErrInvalid`           | Verify                              | The token is not accepted. The reason goes to the Observer only.   |
 | `ErrUnavailable`       | Verify, every management call       | The store could not answer. Verify never authenticates on it.      |
-| `ErrNotFound`          | Revoke, Rotate, LookupUserCode, ApproveDevice, DenyDevice, RevokeGrant | No such token in the caller's org (and subject, when given); for the device calls, no pending, unexpired grant with that user code. |
+| `ErrNotFound`          | Revoke, Rotate, LookupUserCode, ApproveDevice, DenyDevice, RevokeGrant | No such token in the caller's org (and subject, when given); for the device calls, no pending, unexpired grant with that user code; for RevokeGrant, no such grant of that subject (a malformed id included). |
 | `ErrRevoked`           | Rotate                              | The token is already revoked or expired, or a concurrent Rotate won. |
-| `ErrInvalidRequest`    | Issue, Revoke, RevokeAll, Rotate, List, StartDevice, ApproveDevice, DenyDevice, IssueAuthCode, ListGrants, RevokeGrant | A request field breaks a rule; wrapped in `*RequestError`. |
+| `ErrInvalidRequest`    | Issue, Revoke, RevokeAll, Rotate, List, StartDevice, ApproveDevice, DenyDevice, IssueAuthCode, ListGrants, RevokeGrant, PurgeOAuth | A request field breaks a rule; wrapped in `*RequestError`. |
 | `ErrInvalidConfig`     | `New`, `middleware.New`, `sqlstore.New`, `sqlstore.Migrate`, the device and OAuth calls | Unusable configuration; wrapped in `*ConfigError`. A device call without the device formats or a `DeviceStore` gets it; an OAuth call without the `code`, `access` and `refresh` formats or an `OAuthStore` too. |
 | `ErrSchemaOutdated`    | `sqlstore.Store.Check`              | The database schema is older than this release. Run `sqlstore.Migrate`. |
 | `ErrKindNotConfigured` | Rotate                              | The token's kind is no longer in `Config.Kinds`, so it is not renewed. A configuration matter, not a caller error. |
-| `ErrDuplicateID`       | the store, to the Service           | An insert hit an existing id (or a pending user code). Issue, Rotate and StartDevice retry, and callers never see it. |
+| `ErrDuplicateID`       | the store, to the Service           | An insert hit an existing id (or a pending user code). Issue, Rotate, StartDevice, IssueAuthCode, ExchangeAuthCode and RefreshTokens retry with fresh ids, and callers never see it; a generator that keeps repeating is `ErrUnavailable`. |
 | `ErrAuthorizationPending` | PollDevice                       | Nobody has decided yet. RFC 8628 `authorization_pending`.          |
 | `ErrSlowDown`          | PollDevice                          | Polled before the interval passed; the interval grew by 5 s. `slow_down`. |
 | `ErrExpiredToken`      | PollDevice                          | The grant, or the approved token expiry, passed before the exchange. `expired_token`. |
 | `ErrAccessDenied`      | PollDevice                          | The person denied the grant. `access_denied`.                      |
 | `ErrInvalidGrant`      | PollDevice, ExchangeAuthCode, RefreshTokens | Malformed, unknown, wrong, expired or already used device code, authorization code or refresh token, or one bound to another client, redirect URI or resource. `invalid_grant`. |
-| `ErrInvalidScope`      | RefreshTokens                       | The refresh asked for scopes the grant does not hold. `invalid_scope`. |
+| `ErrInvalidScope`      | RefreshTokens                       | The refresh asked for scopes the presented token does not hold, or for malformed scopes. `invalid_scope`. |
 | `ErrTooManyGrants`     | ExchangeAuthCode                    | The subject holds `OAuth.MaxFamiliesPerSubject` live grants; the code was not consumed. |
 | `ErrTooManyPending`    | StartDevice                         | `Device.MaxPending` grants are pending. Retry later.               |
 | `sqlstore.ErrSchemaNewer`    | `sqlstore.Migrate`            | A newer symbolon already migrated this database. It still serves; it is not migrated. |

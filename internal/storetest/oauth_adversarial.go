@@ -1,0 +1,357 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package storetest
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/vaudience/symbolon"
+)
+
+// raceDeadline bounds the race tests: a deadlock surfaces as a timeout or,
+// on PostgreSQL, as a detected deadlock (ErrUnavailable), never as a hang.
+const raceDeadline = 30 * time.Second
+
+func runOAuthAdversarial(t *testing.T, open func(t *testing.T) Harness) {
+	t.Run("OAuthHostRevokeOfARotatedTokenEndsTheGrant", func(t *testing.T) { testOAuthHostRevokeRotated(t, open(t)) })
+	t.Run("OAuthOffboardingStopsPendingCodes", func(t *testing.T) { testOAuthOffboardingCodes(t, open(t)) })
+	t.Run("OAuthRevocationRacesRefresh", func(t *testing.T) { testOAuthRevocationRacesRefresh(t, open) })
+	t.Run("OAuthPurgeKeepsWhatCanStillBeReplayed", func(t *testing.T) { testOAuthPurgeKeeps(t, open(t)) })
+	t.Run("OAuthUnknownCode", func(t *testing.T) { testOAuthUnknownCode(t, open(t)) })
+	t.Run("OAuthRevokedGrantRefusesItsLiveToken", func(t *testing.T) { testOAuthRevokedFamilyLiveToken(t, open(t)) })
+	t.Run("OAuthScopesShrunkByConfig", func(t *testing.T) { testOAuthScopesShrunk(t, open(t)) })
+	t.Run("OAuthListGrantsIsBounded", func(t *testing.T) { testOAuthListGrantsBounded(t, open(t)) })
+	t.Run("OAuthCanceledContext", func(t *testing.T) { testOAuthCanceled(t, open(t)) })
+	t.Run("OAuthCorruptRowsAreAnOutage", func(t *testing.T) { testOAuthCorruptRows(t, open(t)) })
+}
+
+func recordingKit(t *testing.T, h Harness) (Kit, *[]symbolon.Event) {
+	var (
+		mu     sync.Mutex
+		events []symbolon.Event
+	)
+	k := OAuthKit(t, h, func(c *symbolon.Config) {
+		c.OnEvent = func(_ context.Context, _ symbolon.Executor, e symbolon.Event) error {
+			mu.Lock()
+			defer mu.Unlock()
+			events = append(events, e)
+			return nil
+		}
+	})
+	return k, &events
+}
+
+// testOAuthHostRevokeRotated: a host that knows only an old token id (a
+// rotated refresh token, from its audit log) can still end the grant.
+func testOAuthHostRevokeRotated(t *testing.T, h Harness) {
+	k, events := recordingKit(t, h)
+	ctx := context.Background()
+	pair := k.exchange(t)
+	next, err := k.refresh(pair.Refresh.Secret.Reveal())
+	require.NoError(t, err)
+
+	revoke := symbolon.RevokeRequest{OrgID: OrgA, SubjectID: UserA, TokenID: pair.Refresh.Token.ID, Reason: symbolon.ReasonAdmin, Actor: UserB}
+	require.NoError(t, k.Service.Revoke(ctx, revoke))
+	_, err = k.refresh(next.Refresh.Secret.Reveal())
+	require.ErrorIs(t, err, symbolon.ErrInvalidGrant, "the current refresh token died with its grant")
+	require.ErrorIs(t, k.verifyAccess(next.Access.Secret.Reveal()), symbolon.ErrInvalid)
+	last := (*events)[len(*events)-1]
+	assert.Equal(t, symbolon.EventRevoked, last.Type)
+	assert.Equal(t, pair.GrantID, last.FamilyID)
+	assert.Equal(t, ClientMCP, last.ClientID)
+	assert.Equal(t, symbolon.EventFamilyRevoked, (*events)[len(*events)-2].Type)
+	assert.Equal(t, UserB, (*events)[len(*events)-2].Actor)
+
+	before := len(*events)
+	require.NoError(t, k.Service.Revoke(ctx, revoke), "revoking again succeeds")
+	require.NoError(t, k.Service.Revoke(ctx, symbolon.RevokeRequest{
+		OrgID: OrgA, SubjectID: UserA, TokenID: next.Access.Token.ID, Reason: symbolon.ReasonAdmin,
+	}))
+	assert.Len(t, *events, before, "an ended grant reports nothing more")
+	require.ErrorIs(t, k.Service.Revoke(ctx, symbolon.RevokeRequest{
+		OrgID: OrgA, SubjectID: UserB, TokenID: next.Access.Token.ID, Reason: symbolon.ReasonAdmin,
+	}), symbolon.ErrNotFound, "another subject's grant token is not found")
+}
+
+func testOAuthOffboardingCodes(t *testing.T, h Harness) {
+	k := OAuthKit(t, h, nil)
+	ctx := context.Background()
+	pending := k.IssueCode(t, nil)
+	other := k.IssueCode(t, func(r *symbolon.AuthCodeRequest) { r.SubjectID, r.Actor = UserB, UserB })
+	_, err := k.Service.RevokeAll(ctx, symbolon.RevokeAllRequest{OrgID: OrgA, SubjectID: UserA, Reason: symbolon.ReasonOffboarded})
+	require.NoError(t, err)
+	_, err = k.Service.ExchangeAuthCode(ctx, ExchangeReq(pending))
+	require.ErrorIs(t, err, symbolon.ErrInvalidGrant, "a code issued before the offboarding cannot start a grant after it")
+	grants, err := k.Service.ListGrants(ctx, OrgA, UserA)
+	require.NoError(t, err)
+	assert.Empty(t, grants)
+	_, err = k.Service.ExchangeAuthCode(ctx, ExchangeReq(other))
+	require.NoError(t, err, "another subject's code is untouched")
+}
+
+// testOAuthRevocationRacesRefresh races a refresh chain against each way a
+// grant ends. Whatever the interleaving, nothing deadlocks (PostgreSQL
+// would report it as ErrUnavailable) and no token minted by the chain
+// outlives the revocation.
+func testOAuthRevocationRacesRefresh(t *testing.T, open func(t *testing.T) Harness) {
+	ways := map[string]func(ctx context.Context, k Kit, pair symbolon.TokenPair) error{
+		"subject": func(ctx context.Context, k Kit, pair symbolon.TokenPair) error {
+			return k.Service.RevokeGrant(ctx, symbolon.RevokeGrantRequest{OrgID: OrgA, SubjectID: UserA, GrantID: pair.GrantID, Reason: symbolon.ReasonUser})
+		},
+		"client": func(ctx context.Context, k Kit, pair symbolon.TokenPair) error {
+			return k.Service.RevokeOAuthToken(ctx, symbolon.RevokeOAuthTokenRequest{Token: pair.Refresh.Secret.Reveal(), ClientID: ClientMCP})
+		},
+		"host": func(ctx context.Context, k Kit, pair symbolon.TokenPair) error {
+			return k.Service.Revoke(ctx, symbolon.RevokeRequest{OrgID: OrgA, TokenID: pair.Access.Token.ID, Reason: symbolon.ReasonAdmin})
+		},
+		"offboarding": func(ctx context.Context, k Kit, _ symbolon.TokenPair) error {
+			_, err := k.Service.RevokeAll(ctx, symbolon.RevokeAllRequest{OrgID: OrgA, SubjectID: UserA, Reason: symbolon.ReasonOffboarded})
+			return err
+		},
+	}
+	for name, revoke := range ways {
+		t.Run(name, func(t *testing.T) {
+			k := OAuthKit(t, open(t), nil)
+			ctx, cancel := context.WithTimeout(context.Background(), raceDeadline)
+			defer cancel()
+			for range 8 {
+				pair := k.exchange(t)
+				var (
+					wg     sync.WaitGroup
+					minted []symbolon.TokenPair
+				)
+				wg.Add(2)
+				go func() {
+					defer wg.Done()
+					cur := pair.Refresh.Secret.Reveal()
+					for range 25 {
+						p, err := k.Service.RefreshTokens(ctx, symbolon.RefreshRequest{Token: cur, ClientID: ClientMCP})
+						if err != nil {
+							if !errors.Is(err, symbolon.ErrInvalidGrant) {
+								t.Errorf("refresh: %v", err)
+							}
+							return
+						}
+						minted = append(minted, p)
+						cur = p.Refresh.Secret.Reveal()
+					}
+				}()
+				go func() {
+					defer wg.Done()
+					if err := revoke(ctx, k, pair); err != nil {
+						t.Errorf("revoke: %v", err)
+					}
+				}()
+				wg.Wait()
+				require.NoError(t, ctx.Err(), "no deadlock")
+				for _, p := range append(minted, pair) {
+					require.ErrorIs(t, k.verifyAccess(p.Access.Secret.Reveal()), symbolon.ErrInvalid, "no token outlives the revocation")
+					_, err := k.refresh(p.Refresh.Secret.Reveal())
+					require.ErrorIs(t, err, symbolon.ErrInvalidGrant)
+				}
+				grants, err := k.Service.ListGrants(ctx, OrgA, UserA)
+				require.NoError(t, err)
+				require.Empty(t, grants)
+			}
+		})
+	}
+}
+
+func testOAuthPurgeKeeps(t *testing.T, h Harness) {
+	k := OAuthKit(t, h, func(c *symbolon.Config) { c.OAuth.FamilyLifetime = 2 * time.Hour })
+	ctx := context.Background()
+	codeA := k.IssueCode(t, nil)
+	a, err := k.Service.ExchangeAuthCode(ctx, ExchangeReq(codeA))
+	require.NoError(t, err)
+	b := k.exchange(t)
+	require.NoError(t, k.Service.RevokeGrant(ctx, symbolon.RevokeGrantRequest{OrgID: OrgA, SubjectID: UserA, GrantID: b.GrantID, Reason: symbolon.ReasonUser}))
+	k.Clock.Advance(2 * symbolon.DefaultAuthCodeLifetime)
+	live := k.IssueCode(t, nil)
+
+	n, err := k.Service.PurgeOAuth(ctx, k.Clock.Now(), 100)
+	require.NoError(t, err)
+	assert.Equal(t, symbolon.OAuthPurged{}, n, "consumed codes of live grants, a revoked unexpired grant and a live code all stay")
+	_, err = k.Store.Get(ctx, bareID(b.Refresh.Token.ID))
+	require.NoError(t, err, "a revoked grant keeps its tokens until it expires: reuse stays detectable")
+	_, err = k.Service.ExchangeAuthCode(ctx, ExchangeReq(codeA))
+	require.ErrorIs(t, err, symbolon.ErrInvalidGrant)
+	require.ErrorIs(t, k.verifyAccess(a.Access.Secret.Reveal()), symbolon.ErrInvalid, "the kept code still detected its replay")
+	_, err = k.Service.ExchangeAuthCode(ctx, ExchangeReq(live))
+	require.NoError(t, err, "the live code was kept")
+
+	// Batches: three grants expire; limit 1 takes them one at a time.
+	k.Clock.Advance(3 * time.Hour)
+	var total symbolon.OAuthPurged
+	for range 10 {
+		n, err := k.Service.PurgeOAuth(ctx, k.Clock.Now(), 1)
+		require.NoError(t, err)
+		if n == (symbolon.OAuthPurged{}) {
+			break
+		}
+		assert.LessOrEqual(t, n.Grants, int64(1))
+		assert.LessOrEqual(t, n.Codes, int64(1))
+		total.Codes += n.Codes
+		total.Grants += n.Grants
+	}
+	assert.Equal(t, symbolon.OAuthPurged{Codes: 3, Grants: 3}, total)
+
+	for _, bad := range []int{0, -1, symbolon.MaxPurgeBatch + 1} {
+		_, err := k.Service.PurgeOAuth(ctx, k.Clock.Now(), bad)
+		var re *symbolon.RequestError
+		require.ErrorAs(t, err, &re, "limit %d", bad)
+	}
+}
+
+func testOAuthUnknownCode(t *testing.T, h Harness) {
+	k := OAuthKit(t, h, nil)
+	code := k.IssueCode(t, nil)
+	raw := code.Code.Reveal()
+	i := strings.LastIndex(raw, "_")
+	prefix, id, secret := raw[:i], strings.Repeat("Z", symbolon.IDLength), strings.Repeat("Q", symbolon.SecretLength)
+	unknown := prefix + "_" + id + secret + tokenChecksum(prefix, id, secret)
+	req := ExchangeReq(code)
+	req.Code = unknown
+	_, err := k.Service.ExchangeAuthCode(context.Background(), req)
+	require.ErrorIs(t, err, symbolon.ErrInvalidGrant)
+	_, err = k.Service.ExchangeAuthCode(context.Background(), ExchangeReq(code))
+	require.NoError(t, err)
+}
+
+// testOAuthRevokedFamilyLiveToken: the family row decides, not only the
+// token row. RevokeFamilies marks grants only (RevokeAll revokes the
+// tokens after it); a refresh between the two still fails.
+func testOAuthRevokedFamilyLiveToken(t *testing.T, h Harness) {
+	k := OAuthKit(t, h, nil)
+	pair := k.exchange(t)
+	require.NoError(t, oauthTx(t, k.Store, func(ctx context.Context, tx symbolon.OAuthStoreTx) error {
+		_, err := tx.RevokeFamilies(ctx, OrgA, UserA, k.Clock.Now(), symbolon.ReasonAdmin)
+		return err
+	}))
+	tok, err := k.Store.Get(context.Background(), bareID(pair.Refresh.Token.ID))
+	require.NoError(t, err)
+	require.Nil(t, tok.RevokedAt, "precondition: the token row is live")
+	_, err = k.refresh(pair.Refresh.Secret.Reveal())
+	require.ErrorIs(t, err, symbolon.ErrInvalidGrant)
+}
+
+func testOAuthScopesShrunk(t *testing.T, h Harness) {
+	k := OAuthKit(t, h, nil)
+	narrow := OAuthKit(t, h, func(c *symbolon.Config) { c.Scopes = []symbolon.Scope{ScopeWrite} })
+	ctx := context.Background()
+	readOnly := func(r *symbolon.AuthCodeRequest) { r.Scopes = []symbolon.Scope{ScopeRead} }
+
+	code := k.IssueCode(t, readOnly)
+	_, err := narrow.Service.ExchangeAuthCode(ctx, ExchangeReq(code))
+	require.ErrorIs(t, err, symbolon.ErrInvalidGrant, "a code whose every scope is no longer granted mints nothing")
+	pair, err := k.Service.ExchangeAuthCode(ctx, ExchangeReq(code))
+	require.NoError(t, err, "the refused exchange rolled back")
+
+	_, err = narrow.refresh(pair.Refresh.Secret.Reveal())
+	require.ErrorIs(t, err, symbolon.ErrInvalidGrant)
+	_, err = k.refresh(pair.Refresh.Secret.Reveal())
+	require.NoError(t, err, "the refused refresh rotated nothing")
+}
+
+func testOAuthListGrantsBounded(t *testing.T, h Harness) {
+	k := OAuthKit(t, h, nil)
+	require.NoError(t, oauthTx(t, k.Store, func(ctx context.Context, tx symbolon.OAuthStoreTx) error {
+		for i := range symbolon.MaxFamiliesPerSubjectLimit + 5 {
+			if err := tx.InsertFamily(ctx, symbolon.FamilyRecord{
+				ID: fmt.Sprintf("f%011d", i), OrgID: OrgA, SubjectType: UserType, SubjectID: UserA, ClientID: ClientMCP,
+				Resource: ResourceMCP, Scopes: string(ScopeRead), Name: "n", CreatedBy: UserA,
+				CreatedAt: k.Clock.Now(), ExpiresAt: k.Clock.Now().Add(time.Hour),
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	grants, err := k.Service.ListGrants(context.Background(), OrgA, UserA)
+	require.NoError(t, err)
+	assert.Len(t, grants, symbolon.MaxFamiliesPerSubjectLimit)
+}
+
+func testOAuthCanceled(t *testing.T, h Harness) {
+	k := OAuthKit(t, h, nil)
+	code := k.IssueCode(t, nil)
+	pair := k.exchange(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	calls := map[string]func() error{
+		"IssueAuthCode": func() error {
+			_, err := k.Service.IssueAuthCode(ctx, symbolon.AuthCodeRequest{
+				ClientID: ClientMCP, RedirectURI: RedirectMCP, CodeChallenge: Challenge(Verifier),
+				CodeChallengeMethod: symbolon.CodeChallengeMethodS256, Resource: ResourceMCP,
+				Scopes: []symbolon.Scope{ScopeRead}, OrgID: OrgA, SubjectType: UserType, SubjectID: UserA, Name: "n",
+			})
+			return err
+		},
+		"ExchangeAuthCode": func() error { _, err := k.Service.ExchangeAuthCode(ctx, ExchangeReq(code)); return err },
+		"RefreshTokens": func() error {
+			_, err := k.Service.RefreshTokens(ctx, symbolon.RefreshRequest{Token: pair.Refresh.Secret.Reveal(), ClientID: ClientMCP})
+			return err
+		},
+		"RevokeOAuthToken": func() error {
+			return k.Service.RevokeOAuthToken(ctx, symbolon.RevokeOAuthTokenRequest{Token: pair.Refresh.Secret.Reveal(), ClientID: ClientMCP})
+		},
+		"ListGrants": func() error { _, err := k.Service.ListGrants(ctx, OrgA, UserA); return err },
+		"RevokeGrant": func() error {
+			return k.Service.RevokeGrant(ctx, symbolon.RevokeGrantRequest{OrgID: OrgA, SubjectID: UserA, GrantID: pair.GrantID, Reason: symbolon.ReasonUser})
+		},
+		"PurgeOAuth": func() error { _, err := k.Service.PurgeOAuth(ctx, k.Clock.Now(), 10); return err },
+	}
+	for name, call := range calls {
+		require.ErrorIs(t, call(), context.Canceled, name)
+	}
+	_, err := k.Service.ExchangeAuthCode(context.Background(), ExchangeReq(code))
+	require.NoError(t, err, "the canceled calls changed nothing")
+	require.NoError(t, k.verifyAccess(pair.Access.Secret.Reveal()))
+}
+
+// testOAuthCorruptRowsAreAnOutage: a row the library cannot read is
+// ErrUnavailable, never a refusal that looks like the client's fault and
+// never a grant.
+func testOAuthCorruptRows(t *testing.T, h Harness) {
+	k := OAuthKit(t, h, nil)
+	ctx := context.Background()
+	exec := func(q string, args ...any) {
+		t.Helper()
+		_, err := h.Writer.ExecContext(ctx, q, args...)
+		require.NoError(t, err)
+	}
+	codeID := func(c symbolon.AuthCode) string { return strings.TrimPrefix(c.ID, symbolon.AuthCodeIDPrefix) }
+
+	badHash := k.IssueCode(t, nil)
+	exec(`UPDATE symbolon_auth_codes SET code_hash = $1 WHERE id = $2`, "zz", codeID(badHash))
+	_, err := k.Service.ExchangeAuthCode(ctx, ExchangeReq(badHash))
+	require.ErrorIs(t, err, symbolon.ErrUnavailable, "corrupt code hash")
+
+	badScopes := k.IssueCode(t, nil)
+	exec(`UPDATE symbolon_auth_codes SET scopes = $1 WHERE id = $2`, "!! not scopes", codeID(badScopes))
+	_, err = k.Service.ExchangeAuthCode(ctx, ExchangeReq(badScopes))
+	require.ErrorIs(t, err, symbolon.ErrUnavailable, "corrupt code scopes")
+
+	p1 := k.exchange(t)
+	exec(`UPDATE symbolon_tokens SET prefix = $1 WHERE id = $2`, "zz", bareID(p1.Refresh.Token.ID))
+	_, err = k.refresh(p1.Refresh.Secret.Reveal())
+	require.ErrorIs(t, err, symbolon.ErrUnavailable, "corrupt token prefix")
+
+	p2 := k.exchange(t)
+	exec(`UPDATE symbolon_tokens SET kind = $1 WHERE id = $2`, string(symbolon.KindPAT), bareID(p2.Refresh.Token.ID))
+	_, err = k.refresh(p2.Refresh.Secret.Reveal())
+	require.ErrorIs(t, err, symbolon.ErrUnavailable, "corrupt token kind")
+
+	p3 := k.exchange(t)
+	exec(`UPDATE symbolon_tokens SET scopes = $1 WHERE id = $2`, "!! not scopes", bareID(p3.Refresh.Token.ID))
+	_, err = k.refresh(p3.Refresh.Secret.Reveal())
+	require.ErrorIs(t, err, symbolon.ErrUnavailable, "corrupt token scopes")
+}

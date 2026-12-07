@@ -28,8 +28,10 @@ const (
 	// revoking the grant.
 	DefaultRefreshReuseLeeway = 10 * time.Second
 	MaxRefreshReuseLeeway     = time.Minute
-	// DefaultMaxFamiliesPerSubject bounds the live grants of one subject.
+	// DefaultMaxFamiliesPerSubject bounds the live grants of one subject;
+	// MaxFamiliesPerSubjectLimit bounds the setting (and ListGrants).
 	DefaultMaxFamiliesPerSubject = 20
+	MaxFamiliesPerSubjectLimit   = 200
 	// AuthCodeIDPrefix is how a code id is shown (cod_…), FamilyIDPrefix
 	// how a grant is (fam_…).
 	AuthCodeIDPrefix = "cod_"
@@ -39,13 +41,21 @@ const (
 	// CodeChallengeMethodS256 is the only PKCE method (OAuth 2.1).
 	CodeChallengeMethodS256 = "S256"
 
+	schemeHTTPS  = "https"
+	schemeHTTP   = "http"
+	loopbackV4   = "127.0.0.1"
+	loopbackV6   = "::1"
+	loopbackName = "localhost"
+
 	// codeChallengeLen is base64url without padding of a SHA-256.
 	codeChallengeLen = 43
 	minVerifierLen   = 43
 	maxVerifierLen   = 128
 	// maxListGrants bounds ListGrants: MaxFamiliesPerSubject is the real
 	// bound, this one holds when the cap was lowered later.
-	maxListGrants = 200
+	maxListGrants = MaxFamiliesPerSubjectLimit
+	// MaxPurgeBatch bounds PurgeOAuth's limit.
+	MaxPurgeBatch = 10000
 )
 
 // Request field names in RequestError.
@@ -53,7 +63,6 @@ const (
 	fieldRedirectURI   = "RedirectURI"
 	fieldCodeChallenge = "CodeChallenge"
 	fieldChallengeAlg  = "CodeChallengeMethod"
-	fieldGrantID       = "GrantID"
 )
 
 // Config field names in ConfigError.
@@ -63,7 +72,8 @@ const (
 )
 
 // OAuthConfig configures the authorization code grant. Zero values take
-// the defaults. The access token's lifetime is the KindAccess lifetime
+// the defaults; a negative RefreshReuseLeeway means none (every reuse of a
+// rotated token revokes the grant). The access token's lifetime is the KindAccess lifetime
 // (Config.KindLifetimes, else MaxLifetime); the refresh token's is the
 // KindRefresh lifetime, an idle limit renewed by each rotation and capped
 // by the family's.
@@ -81,14 +91,18 @@ func (o *OAuthConfig) normalise() error {
 	if o.FamilyLifetime == 0 {
 		o.FamilyLifetime = DefaultFamilyLifetime
 	}
-	if o.RefreshReuseLeeway == 0 {
+	switch {
+	case o.RefreshReuseLeeway == 0:
 		o.RefreshReuseLeeway = DefaultRefreshReuseLeeway
+	case o.RefreshReuseLeeway < 0:
+		o.RefreshReuseLeeway = 0
 	}
 	if o.MaxFamiliesPerSubject == 0 {
 		o.MaxFamiliesPerSubject = DefaultMaxFamiliesPerSubject
 	}
 	if o.CodeLifetime < time.Second || o.CodeLifetime > MaxAuthCodeLifetime || o.FamilyLifetime < time.Minute ||
-		o.RefreshReuseLeeway < 0 || o.RefreshReuseLeeway > MaxRefreshReuseLeeway || o.MaxFamiliesPerSubject < 1 {
+		o.RefreshReuseLeeway > MaxRefreshReuseLeeway || o.MaxFamiliesPerSubject < 1 ||
+		o.MaxFamiliesPerSubject > MaxFamiliesPerSubjectLimit {
 		return invalidConfig(cfgOAuth)
 	}
 	return nil
@@ -163,6 +177,13 @@ type Grant struct {
 	LastRefreshedAt *time.Time
 }
 
+// RevokeOAuthTokenRequest is the client's RFC 7009 revocation request.
+// Both fields are untrusted.
+type RevokeOAuthTokenRequest struct {
+	Token    string
+	ClientID string
+}
+
 // RevokeGrantRequest revokes one grant of a subject.
 type RevokeGrantRequest struct {
 	OrgID     string
@@ -172,15 +193,16 @@ type RevokeGrantRequest struct {
 	Actor     string
 }
 
-// errCodeRaced: a concurrent exchange consumed the code first.
-var errCodeRaced = errors.New("symbolon: authorization code consumed concurrently")
+// errRefreshRaced: a concurrent refresh rotated the token first. The
+// transaction rolls back and the retry applies the reuse rules.
+var errRefreshRaced = errors.New("symbolon: refresh token rotated concurrently")
 
 func (s *Service) oauthStore() (OAuthStore, error) {
-	os, ok := s.cfg.Store.(OAuthStore)
+	st, ok := s.cfg.Store.(OAuthStore)
 	if !ok {
 		return nil, invalidConfig(cfgOAuthStore)
 	}
-	return os, nil
+	return st, nil
 }
 
 func oauthTx(tx StoreTx) (OAuthStoreTx, error) {
@@ -204,12 +226,12 @@ func (s *Service) oauthPrefixes() (code, access, refresh string, err error) {
 }
 
 func (s *Service) oauthReady() (OAuthStore, string, string, string, error) {
-	os, err := s.oauthStore()
+	st, err := s.oauthStore()
 	if err != nil {
 		return nil, "", "", "", err
 	}
 	c, a, r, err := s.oauthPrefixes()
-	return os, c, a, r, err
+	return st, c, a, r, err
 }
 
 // IssueAuthCode issues an authorization code bound to the client, redirect
@@ -278,7 +300,7 @@ func (s *Service) IssueAuthCode(ctx context.Context, req AuthCodeRequest) (AuthC
 			}
 			return s.emit(ctx, tx, Event{
 				Type: EventCodeIssued, OrgID: rec.OrgID, SubjectType: rec.SubjectType, SubjectID: rec.SubjectID,
-				Actor: rec.CreatedBy, GrantID: AuthCodeIDPrefix + rec.ID, FamilyID: FamilyIDPrefix + rec.FamilyID,
+				Actor: rec.CreatedBy, CodeID: AuthCodeIDPrefix + rec.ID, FamilyID: FamilyIDPrefix + rec.FamilyID,
 				ClientID: rec.ClientID, Scopes: scopes,
 			})
 		})
@@ -299,7 +321,7 @@ func (s *Service) IssueAuthCode(ctx context.Context, req AuthCodeRequest) (AuthC
 // revokes the grant the first one created (RFC 9700 §4.5). Every refusal
 // is ErrInvalidGrant (ErrTooManyGrants at the subject's cap).
 func (s *Service) ExchangeAuthCode(ctx context.Context, req ExchangeRequest) (TokenPair, error) {
-	os, _, accessPrefix, refreshPrefix, err := s.oauthReady()
+	st, _, accessPrefix, refreshPrefix, err := s.oauthReady()
 	if err != nil {
 		return TokenPair{}, err
 	}
@@ -309,7 +331,7 @@ func (s *Service) ExchangeAuthCode(ctx context.Context, req ExchangeRequest) (To
 	}
 	// The read path proves the code and the binding first: a guessed or
 	// stolen code never takes the write lock.
-	pre, err := os.GetAuthCode(ctx, pt.id)
+	pre, err := st.GetAuthCode(ctx, pt.id)
 	switch {
 	case errors.Is(err, ErrNotFound):
 		return TokenPair{}, ErrInvalidGrant
@@ -321,6 +343,14 @@ func (s *Service) ExchangeAuthCode(ctx context.Context, req ExchangeRequest) (To
 			return TokenPair{}, ErrUnavailable
 		}
 		return TokenPair{}, ErrInvalidGrant
+	}
+	// The host's subject check runs before the transaction (it may query
+	// the host's tables on another connection): a subject disabled after
+	// consenting cannot start the grant.
+	if pre.ConsumedAt == nil {
+		if err := s.checkCodeSubject(ctx, pre); err != nil {
+			return TokenPair{}, err
+		}
 	}
 	var (
 		out     TokenPair
@@ -351,7 +381,8 @@ func (s *Service) ExchangeAuthCode(ctx context.Context, req ExchangeRequest) (To
 			}
 			if c.ConsumedAt != nil {
 				outcome = ErrInvalidGrant
-				return s.revokeFamily(ctx, tx, otx, c.FamilyID, ReasonReplayed, c.SubjectID, now)
+				_, err := s.revokeFamily(ctx, tx, otx, c.FamilyID, ReasonReplayed, "", now)
+				return err
 			}
 			if !now.Before(c.ExpiresAt) {
 				outcome = ErrInvalidGrant
@@ -365,7 +396,8 @@ func (s *Service) ExchangeAuthCode(ctx context.Context, req ExchangeRequest) (To
 				// Another exchange consumed it between our read and our
 				// write (PostgreSQL); that is a replay too.
 				outcome = ErrInvalidGrant
-				return s.revokeFamily(ctx, tx, otx, c.FamilyID, ReasonReplayed, c.SubjectID, now)
+				_, err := s.revokeFamily(ctx, tx, otx, c.FamilyID, ReasonReplayed, "", now)
+				return err
 			}
 			pair, err := s.mintFamily(ctx, tx, otx, c, accessPrefix, refreshPrefix, now)
 			if err != nil {
@@ -373,9 +405,10 @@ func (s *Service) ExchangeAuthCode(ctx context.Context, req ExchangeRequest) (To
 			}
 			out = pair
 			return s.emit(ctx, tx, Event{
-				Type: EventCodeExchanged, TokenID: pair.Access.Token.ID, Kind: KindAccess, OrgID: c.OrgID,
-				SubjectType: c.SubjectType, SubjectID: c.SubjectID, Actor: c.CreatedBy, GrantID: AuthCodeIDPrefix + c.ID,
-				FamilyID: pair.GrantID, ClientID: c.ClientID, Scopes: pair.Access.Token.Scopes,
+				Type: EventCodeExchanged, Kind: KindAccess, OrgID: c.OrgID, SubjectType: c.SubjectType,
+				SubjectID: c.SubjectID, Actor: c.CreatedBy, CodeID: AuthCodeIDPrefix + c.ID, FamilyID: pair.GrantID,
+				AccessTokenID: pair.Access.Token.ID, RefreshTokenID: pair.Refresh.Token.ID, ClientID: c.ClientID,
+				Scopes: pair.Access.Token.Scopes,
 			})
 		})
 		if errors.Is(err, ErrDuplicateID) && attempt+1 < issueAttempts {
@@ -384,7 +417,7 @@ func (s *Service) ExchangeAuthCode(ctx context.Context, req ExchangeRequest) (To
 		break
 	}
 	switch {
-	case errors.Is(err, ErrInvalidGrant), errors.Is(err, errCodeRaced):
+	case errors.Is(err, ErrInvalidGrant):
 		return TokenPair{}, ErrInvalidGrant
 	case err != nil:
 		return TokenPair{}, s.writeErr(ctx, err)
@@ -406,6 +439,9 @@ func (s *Service) mintFamily(ctx context.Context, tx StoreTx, otx OAuthStoreTx, 
 	if len(scopes) == 0 {
 		return TokenPair{}, ErrInvalidGrant
 	}
+	// The count is exact on SQLite (one writer); on PostgreSQL two
+	// concurrent exchanges of one subject may both pass it, so the cap can
+	// be exceeded by the number of exchanges in flight (docs/oauth.md).
 	live, err := otx.CountLiveFamilies(ctx, c.OrgID, c.SubjectID, now)
 	if err != nil {
 		return TokenPair{}, err
@@ -512,15 +548,17 @@ func (s *Service) RefreshTokens(ctx context.Context, req RefreshRequest) (TokenP
 	// The host's subject check runs before the transaction: it may query
 	// the host's own tables on another connection.
 	if pre.RevokedAt == nil && s.cfg.CheckSubject != nil {
+		stored, ok := parseStoredScopes(pre.Scopes)
+		if !ok {
+			return TokenPair{}, ErrUnavailable
+		}
 		p := Principal{
 			TokenID: TokenIDPrefix + pre.ID, Kind: pre.Kind, SubjectType: pre.SubjectType, SubjectID: pre.SubjectID,
-			OrgID: pre.OrgID, CreatedBy: pre.CreatedBy, ClientID: pre.ClientID, Resource: pre.Resource, ExpiresAt: pre.ExpiresAt,
+			OrgID: pre.OrgID, CreatedBy: pre.CreatedBy, ClientID: pre.ClientID, Resource: pre.Resource,
+			Scopes: stored.intersect(s.allowed), ExpiresAt: pre.ExpiresAt,
 		}
-		if err := s.cfg.CheckSubject(ctx, p); err != nil {
-			if errors.Is(err, ErrUnavailable) || ctx.Err() != nil {
-				return TokenPair{}, s.writeErr(ctx, ErrUnavailable)
-			}
-			return TokenPair{}, ErrInvalidGrant
+		if err := s.subjectAllowed(ctx, p); err != nil {
+			return TokenPair{}, err
 		}
 	}
 	var (
@@ -543,21 +581,26 @@ func (s *Service) RefreshTokens(ctx context.Context, req RefreshRequest) (TokenP
 			if err != nil {
 				return err
 			}
-			if o, err := s.refreshRefusal(ctx, tx, otx, old, now); o != nil || err != nil {
-				outcome = o
+			if refused, err := s.refreshRefusal(ctx, tx, otx, old, now); refused || err != nil {
+				if refused {
+					outcome = ErrInvalidGrant
+				}
 				return err
 			}
-			fam, err := otx.GetFamily(ctx, old.FamilyID)
-			if errors.Is(err, ErrNotFound) {
-				outcome = ErrInvalidGrant
-				return nil
-			}
+			// The family row is the refresh's first lock (the global order
+			// is codes, families, tokens), and the guard refuses a grant
+			// revoked or expired meanwhile.
+			touched, err := otx.TouchFamily(ctx, old.FamilyID, now)
 			if err != nil {
 				return err
 			}
-			if fam.RevokedAt != nil || !now.Before(fam.ExpiresAt) {
+			if touched != 1 {
 				outcome = ErrInvalidGrant
 				return nil
+			}
+			fam, err := otx.GetFamily(ctx, old.FamilyID)
+			if err != nil {
+				return err // the row just touched exists
 			}
 			stored, ok := parseStoredScopes(old.Scopes)
 			if !ok {
@@ -591,16 +634,14 @@ func (s *Service) RefreshTokens(ctx context.Context, req RefreshRequest) (TokenP
 				return err
 			}
 			if n != 1 {
-				return errCodeRaced
-			}
-			if err := otx.TouchFamily(ctx, fam.ID, now); err != nil {
-				return err
+				return errRefreshRaced
 			}
 			out = pair
 			return s.emit(ctx, tx, Event{
 				Type: EventRefreshed, TokenID: TokenIDPrefix + old.ID, Kind: KindRefresh, OrgID: old.OrgID,
 				SubjectType: old.SubjectType, SubjectID: old.SubjectID, Actor: old.SubjectID,
 				ReplacedBy: pair.Refresh.Token.ID, FamilyID: pair.GrantID, ClientID: old.ClientID, Scopes: scopes,
+				AccessTokenID: pair.Access.Token.ID, RefreshTokenID: pair.Refresh.Token.ID,
 			})
 		})
 		if errors.Is(err, ErrDuplicateID) && attempt+1 < issueAttempts {
@@ -608,13 +649,13 @@ func (s *Service) RefreshTokens(ctx context.Context, req RefreshRequest) (TokenP
 		}
 		// A refresh that lost the race rolled back its pair; the next
 		// attempt reads the rotated token and applies the reuse rules.
-		if errors.Is(err, errCodeRaced) && attempt+1 < issueAttempts {
+		if errors.Is(err, errRefreshRaced) && attempt+1 < issueAttempts {
 			continue
 		}
 		break
 	}
 	switch {
-	case errors.Is(err, errCodeRaced):
+	case errors.Is(err, errRefreshRaced):
 		return TokenPair{}, ErrInvalidGrant
 	case err != nil:
 		return TokenPair{}, s.writeErr(ctx, err)
@@ -624,54 +665,81 @@ func (s *Service) RefreshTokens(ctx context.Context, req RefreshRequest) (TokenP
 	return out, nil
 }
 
-// refreshRefusal decides a refresh token that is no longer usable. A token
-// rotated within the leeway is refused quietly; one rotated earlier is a
-// reuse and revokes its family.
-func (s *Service) refreshRefusal(ctx context.Context, tx StoreTx, otx OAuthStoreTx, old Record, now time.Time) (error, error) {
+// refreshRefusal reports whether a refresh token is no longer usable. A
+// token rotated within the leeway is refused quietly; one rotated earlier
+// is a reuse and revokes its family.
+func (s *Service) refreshRefusal(ctx context.Context, tx StoreTx, otx OAuthStoreTx, old Record, now time.Time) (bool, error) {
 	if old.RevokedAt != nil {
 		if RevokeReason(old.RevokedReason) == ReasonRotated && now.Sub(*old.RevokedAt) > s.cfg.OAuth.RefreshReuseLeeway {
-			return ErrInvalidGrant, s.revokeFamily(ctx, tx, otx, old.FamilyID, ReasonReplayed, old.SubjectID, now)
+			_, err := s.revokeFamily(ctx, tx, otx, old.FamilyID, ReasonReplayed, "", now)
+			return true, err
 		}
-		return ErrInvalidGrant, nil
+		return true, nil
 	}
-	if !now.Before(old.ExpiresAt) {
-		return ErrInvalidGrant, nil
-	}
-	return nil, nil
+	return !now.Before(old.ExpiresAt), nil
 }
 
-// revokeFamily revokes a family and its tokens and reports it, once.
+// revokeFamily ends a family and its tokens, family row first, and reports
+// EventFamilyRevoked when the family changed (only then: revoking twice
+// reports once). actor is empty for a replay. It returns whether the
+// family changed.
 func (s *Service) revokeFamily(ctx context.Context, tx StoreTx, otx OAuthStoreTx, familyID string,
-	reason RevokeReason, actor string, now time.Time) error {
+	reason RevokeReason, actor string, now time.Time) (bool, error) {
+	changed, n, err := otx.RevokeFamily(ctx, familyID, now, reason)
+	if err != nil || !changed {
+		// Unchanged: already revoked, or a code replayed before its
+		// exchange created the family.
+		return false, err
+	}
 	fam, err := otx.GetFamily(ctx, familyID)
-	if errors.Is(err, ErrNotFound) {
-		return nil // a code replayed before its exchange created the family
-	}
 	if err != nil {
-		return err
+		return false, err // the row just revoked exists
 	}
-	if fam.RevokedAt != nil {
-		return nil
-	}
-	n, err := otx.RevokeFamily(ctx, familyID, now, reason)
-	if err != nil {
-		return err
-	}
-	return s.emit(ctx, tx, Event{
+	return true, s.emit(ctx, tx, Event{
 		Type: EventFamilyRevoked, OrgID: fam.OrgID, SubjectType: fam.SubjectType, SubjectID: fam.SubjectID,
 		Actor: actor, Reason: reason, Count: n, FamilyID: FamilyIDPrefix + fam.ID, ClientID: fam.ClientID,
 	})
+}
+
+// checkCodeSubject runs Config.CheckSubject on the subject of a code
+// before its exchange.
+func (s *Service) checkCodeSubject(ctx context.Context, c AuthCodeRecord) error {
+	if s.cfg.CheckSubject == nil {
+		return nil
+	}
+	granted, ok := parseStoredScopes(c.Scopes)
+	if !ok {
+		return ErrUnavailable
+	}
+	return s.subjectAllowed(ctx, Principal{
+		Kind: KindAuthCode, SubjectType: c.SubjectType, SubjectID: c.SubjectID, OrgID: c.OrgID,
+		CreatedBy: c.CreatedBy, ClientID: c.ClientID, Resource: c.Resource, Scopes: granted.intersect(s.allowed),
+		ExpiresAt: c.ExpiresAt,
+	})
+}
+
+// subjectAllowed maps a CheckSubject refusal to ErrInvalidGrant and an
+// outage to ErrUnavailable.
+func (s *Service) subjectAllowed(ctx context.Context, p Principal) error {
+	if err := s.cfg.CheckSubject(ctx, p); err != nil {
+		if errors.Is(err, ErrUnavailable) || ctx.Err() != nil {
+			return s.writeErr(ctx, ErrUnavailable)
+		}
+		return ErrInvalidGrant
+	}
+	return nil
 }
 
 // RevokeOAuthToken is RFC 7009 revocation by the client: a refresh token
 // revokes its whole grant, an access token itself. A token that is
 // malformed, unknown, of another kind or of another client is ignored and
 // nil is returned, as the RFC asks; only an outage is an error.
-func (s *Service) RevokeOAuthToken(ctx context.Context, raw, clientID string) error {
+func (s *Service) RevokeOAuthToken(ctx context.Context, req RevokeOAuthTokenRequest) error {
 	if _, _, _, _, err := s.oauthReady(); err != nil {
 		return err
 	}
-	pt, ok := s.formats.parse(raw)
+	clientID := req.ClientID
+	pt, ok := s.formats.parse(req.Token)
 	if !ok || (pt.kind != KindAccess && pt.kind != KindRefresh) {
 		return nil
 	}
@@ -691,8 +759,11 @@ func (s *Service) RevokeOAuthToken(ctx context.Context, raw, clientID string) er
 		if err != nil {
 			return err
 		}
+		// The client acts for the subject that consented; the event's actor
+		// is the client, not the subject.
 		if pt.kind == KindRefresh {
-			return s.revokeFamily(ctx, tx, otx, rec.FamilyID, ReasonUser, rec.SubjectID, now)
+			_, err := s.revokeFamily(ctx, tx, otx, rec.FamilyID, ReasonUser, "", now)
+			return err
 		}
 		n, err := tx.Revoke(ctx, RevokeQuery{OrgID: rec.OrgID, TokenID: rec.ID, At: now, Reason: ReasonUser})
 		if err != nil || n == 0 {
@@ -700,7 +771,7 @@ func (s *Service) RevokeOAuthToken(ctx context.Context, raw, clientID string) er
 		}
 		return s.emit(ctx, tx, Event{
 			Type: EventRevoked, TokenID: TokenIDPrefix + rec.ID, Kind: rec.Kind, OrgID: rec.OrgID,
-			SubjectType: rec.SubjectType, SubjectID: rec.SubjectID, Actor: rec.SubjectID, Reason: ReasonUser,
+			SubjectType: rec.SubjectType, SubjectID: rec.SubjectID, Reason: ReasonUser,
 			FamilyID: FamilyIDPrefix + rec.FamilyID, ClientID: rec.ClientID,
 		})
 	})
@@ -709,7 +780,7 @@ func (s *Service) RevokeOAuthToken(ctx context.Context, raw, clientID string) er
 
 // ListGrants returns the live grants of a subject, oldest first.
 func (s *Service) ListGrants(ctx context.Context, orgID, subjectID string) ([]Grant, error) {
-	os, err := s.oauthStore()
+	st, err := s.oauthStore()
 	if err != nil {
 		return nil, err
 	}
@@ -719,7 +790,7 @@ func (s *Service) ListGrants(ctx context.Context, orgID, subjectID string) ([]Gr
 	if subjectID == "" {
 		return nil, invalidField(fieldSubjectID)
 	}
-	recs, err := os.ListFamilies(ctx, FamilyQuery{OrgID: orgID, SubjectID: subjectID, Now: s.now(), Limit: maxListGrants})
+	recs, err := st.ListFamilies(ctx, FamilyQuery{OrgID: orgID, SubjectID: subjectID, Now: s.now(), Limit: maxListGrants})
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -769,22 +840,28 @@ func (s *Service) RevokeGrant(ctx context.Context, req RevokeGrantRequest) error
 		if err != nil {
 			return err
 		}
-		return s.revokeFamily(ctx, tx, otx, id, req.Reason, actorOr(req.Actor, req.SubjectID), now)
+		_, err = s.revokeFamily(ctx, tx, otx, id, req.Reason, actorOr(req.Actor, req.SubjectID), now)
+		return err
 	})
 	return s.writeErr(ctx, err)
 }
 
-// PurgeOAuth deletes codes that expired before the given time, and grants
-// that expired before it with all their tokens. It returns how many codes
-// and grants it deleted. Hosts run it from a periodic sweep.
-func (s *Service) PurgeOAuth(ctx context.Context, before time.Time) (int64, error) {
-	os, err := s.oauthStore()
+// PurgeOAuth deletes at most limit grants that expired before the given
+// time, with all their tokens, and at most limit codes that expired before
+// it and can no longer be replayed against a grant (unconsumed, or their
+// grant is gone). Hosts run it from a periodic sweep, repeating while a
+// batch comes back full.
+func (s *Service) PurgeOAuth(ctx context.Context, before time.Time, limit int) (OAuthPurged, error) {
+	st, err := s.oauthStore()
 	if err != nil {
-		return 0, err
+		return OAuthPurged{}, err
 	}
-	n, err := os.PurgeOAuth(ctx, before.UTC().Truncate(timePrecision))
+	if limit < 1 || limit > MaxPurgeBatch {
+		return OAuthPurged{}, invalidField(fieldLimit)
+	}
+	n, err := st.PurgeOAuth(ctx, before.UTC().Truncate(timePrecision), limit)
 	if err != nil {
-		return 0, s.writeErr(ctx, err)
+		return OAuthPurged{}, s.writeErr(ctx, err)
 	}
 	return n, nil
 }
@@ -862,14 +939,24 @@ func isUnreserved(s string) bool {
 	return true
 }
 
-// validRedirectURI is a sanity bound only: an absolute http(s) URI without
-// fragment or userinfo. Matching it against the client's registration is
-// the host's job, done before IssueAuthCode.
+// validRedirectURI is a sanity bound only: an absolute https URI, or http
+// on a loopback host (RFC 8252 §7.3), without fragment or userinfo.
+// Matching it against the client's registration is the host's job, done
+// before IssueAuthCode.
 func validRedirectURI(r string) bool {
-	if !validText(r, 1, MaxRedirectURILen) || strings.ContainsAny(r, " \\") {
+	if !validText(r, 1, MaxRedirectURILen) || strings.ContainsAny(r, " \\#") {
 		return false
 	}
 	u, err := url.Parse(r)
-	return err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" && u.User == nil &&
-		u.Fragment == "" && !strings.Contains(r, "#")
+	if err != nil || u.Host == "" || u.User != nil || u.Fragment != "" {
+		return false
+	}
+	switch u.Scheme {
+	case schemeHTTPS:
+		return true
+	case schemeHTTP:
+		h := u.Hostname()
+		return h == loopbackV4 || h == loopbackV6 || h == loopbackName
+	}
+	return false
 }

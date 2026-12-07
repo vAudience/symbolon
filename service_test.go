@@ -130,17 +130,18 @@ func TestIssue_RefusesBadRequests(t *testing.T) {
 func TestIssue_ReturnsTheStoredToken(t *testing.T) {
 	k, _ := kit(t, nil)
 	iss := k.Issue(t, func(r *symbolon.IssueRequest) {
-		r.Kind, r.SubjectType, r.CreatedBy = symbolon.KindAgent, "agent", storetest.UserB
+		r.Kind, r.SubjectType, r.CreatedBy = symbolon.KindAccess, "agent", storetest.UserB
 		r.ClientID, r.Resource, r.Metadata = "cli", "https://api.example.com/", json.RawMessage(`{"host":"h"}`)
 		r.Scopes = []symbolon.Scope{storetest.ScopeWrite, storetest.ScopeRead, storetest.ScopeRead}
 	})
 	tok := iss.Token
 	assert.Regexp(t, `^tok_[0-9A-Za-z]{12}$`, tok.ID)
-	assert.Equal(t, symbolon.KindAgent, tok.Kind)
+	assert.Equal(t, symbolon.KindAccess, tok.Kind)
+	assert.Equal(t, "https://api.example.com/", tok.Resource)
 	assert.Equal(t, symbolon.Scopes{storetest.ScopeRead, storetest.ScopeWrite}, tok.Scopes, "canonical scopes")
 	assert.JSONEq(t, `{"host":"h"}`, string(tok.Metadata))
 	assert.True(t, tok.CreatedAt.Equal(storetest.Epoch))
-	assert.True(t, strings.HasPrefix(iss.Secret.Reveal(), storetest.PrefixAgent+"_"))
+	assert.True(t, strings.HasPrefix(iss.Secret.Reveal(), storetest.PrefixAccess+"_"))
 	assert.NotContains(t, fmt.Sprintf("%+v", iss), iss.Secret.Reveal(), "printing the result never shows the token")
 	js, err := json.Marshal(iss)
 	require.NoError(t, err)

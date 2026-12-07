@@ -103,3 +103,11 @@ host registers the closed set in `Config.Scopes`:
 - A scope the host later removes stops granting anything at the next Verify.
 - Rotate narrows a token to the scopes still granted, and refuses to rotate one with no scope left
   (`RequestError{Field: "Scopes"}`).
+
+## Resource (audience)
+
+`IssueRequest.Resource` binds a token to an audience (RFC 8707): an absolute URI without a
+fragment, not even a bare `#`. Only `access` tokens carry one; `Issue` refuses a resource on any
+other kind (`RequestError{Field: "Resource"}`), because Verify would treat it as an audience the
+token can never be presented to. OAuth access tokens get theirs from the grant
+([oauth.md](oauth.md)).

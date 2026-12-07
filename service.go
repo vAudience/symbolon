@@ -98,8 +98,10 @@ type Config struct {
 	ValidateOwner func(id string) bool
 	// CheckSubject, when set, runs on every Verify after the token itself
 	// checked out, so a host can refuse tokens of a user who left the org
-	// or a deleted org. Return an error wrapping ErrUnavailable for an
-	// outage; any other error refuses the token.
+	// or a deleted org. It also runs before an authorization code exchange
+	// (with the code's subject, Kind KindAuthCode and its scopes) and
+	// before a refresh (the refresh token's principal). Return an error
+	// wrapping ErrUnavailable for an outage; any other error refuses.
 	CheckSubject func(ctx context.Context, p Principal) error
 	// OnEvent, when set, runs inside the write transaction of every token
 	// change. An error rolls the change back.
@@ -552,7 +554,9 @@ func (s *Service) checkIssue(req IssueRequest, now time.Time) (Scopes, error) {
 	if req.ClientID != "" && !validText(req.ClientID, 1, MaxClientIDLen) {
 		return nil, invalidField(fieldClientID)
 	}
-	if !validResource(req.Resource) {
+	// A resource binds an access token to an audience; on any other kind
+	// it would mean nothing to Verify.
+	if !validResource(req.Resource) || (req.Resource != "" && req.Kind != KindAccess) {
 		return nil, invalidField(fieldResource)
 	}
 	if !validMetadata(req.Metadata) {
@@ -626,8 +630,9 @@ type RevokeRequest struct {
 }
 
 // Revoke revokes a token. Revoking an already revoked token succeeds and
-// keeps the first revocation. A token of another org (or subject) is
-// ErrNotFound.
+// keeps the first revocation. A token of an OAuth grant ends the whole
+// grant, even when that token was already revoked. A token of another org
+// (or subject) is ErrNotFound.
 func (s *Service) Revoke(ctx context.Context, req RevokeRequest) error {
 	if err := s.checkManage(req.OrgID, req.SubjectID, req.Actor); err != nil {
 		return err
@@ -641,35 +646,48 @@ func (s *Service) Revoke(ctx context.Context, req RevokeRequest) error {
 	}
 	now := s.now()
 	err := s.cfg.Store.Write(ctx, func(ctx context.Context, tx StoreTx) error {
-		n, err := tx.Revoke(ctx, RevokeQuery{OrgID: req.OrgID, SubjectID: req.SubjectID, TokenID: id, At: now, Reason: req.Reason})
-		if err != nil {
-			return err
-		}
 		rec, err := tx.Get(ctx, id)
 		if errors.Is(err, ErrNotFound) || (err == nil && !owns(rec, req.OrgID, req.SubjectID)) {
 			return ErrNotFound
 		}
-		if err != nil || n == 0 {
-			return err // already revoked: idempotent, no second event
-		}
-		if err := s.emit(ctx, tx, Event{
-			Type: EventRevoked, TokenID: TokenIDPrefix + id, Kind: rec.Kind, OrgID: rec.OrgID,
-			SubjectType: rec.SubjectType, SubjectID: rec.SubjectID, Actor: req.Actor, Reason: req.Reason,
-		}); err != nil {
-			return err
-		}
-		if rec.FamilyID == "" {
-			return nil
-		}
-		// A token of an OAuth grant ends the grant: its sibling could
-		// otherwise mint new tokens.
-		otx, err := oauthTx(tx)
 		if err != nil {
 			return err
 		}
-		return s.revokeFamily(ctx, tx, otx, rec.FamilyID, req.Reason, actorOr(req.Actor, req.SubjectID), now)
+		if rec.FamilyID != "" {
+			return s.revokeGrantToken(ctx, tx, rec, req, now)
+		}
+		n, err := tx.Revoke(ctx, RevokeQuery{OrgID: req.OrgID, SubjectID: req.SubjectID, TokenID: id, At: now, Reason: req.Reason})
+		if err != nil || n == 0 {
+			return err // already revoked: idempotent, no second event
+		}
+		return s.emit(ctx, tx, Event{
+			Type: EventRevoked, TokenID: TokenIDPrefix + id, Kind: rec.Kind, OrgID: rec.OrgID,
+			SubjectType: rec.SubjectType, SubjectID: rec.SubjectID, Actor: req.Actor, Reason: req.Reason,
+		})
 	})
 	return s.writeErr(ctx, err)
+}
+
+// revokeGrantToken revokes a token of an OAuth grant by ending the grant:
+// a sibling refresh token could otherwise mint new tokens. The family row
+// is locked first (the global order is codes, families, tokens), and the
+// grant ends even when this token was already revoked (a rotated refresh
+// token), which is how a host stops a grant it knows only one token id of.
+// Events are reported only when the grant changed.
+func (s *Service) revokeGrantToken(ctx context.Context, tx StoreTx, rec Record, req RevokeRequest, now time.Time) error {
+	otx, err := oauthTx(tx)
+	if err != nil {
+		return err
+	}
+	changed, err := s.revokeFamily(ctx, tx, otx, rec.FamilyID, req.Reason, req.Actor, now)
+	if err != nil || !changed {
+		return err
+	}
+	return s.emit(ctx, tx, Event{
+		Type: EventRevoked, TokenID: TokenIDPrefix + rec.ID, Kind: rec.Kind, OrgID: rec.OrgID,
+		SubjectType: rec.SubjectType, SubjectID: rec.SubjectID, Actor: req.Actor, Reason: req.Reason,
+		FamilyID: FamilyIDPrefix + rec.FamilyID, ClientID: rec.ClientID,
+	})
 }
 
 func owns(r Record, orgID, subjectID string) bool {
@@ -710,16 +728,23 @@ func (s *Service) RevokeAll(ctx context.Context, req RevokeAllRequest) (int64, e
 	now := s.now()
 	var n int64
 	err := s.cfg.Store.Write(ctx, func(ctx context.Context, tx StoreTx) error {
+		// The global lock order is codes, families, tokens: unconsumed
+		// codes first (one issued before the offboarding cannot start a
+		// grant after it, and an exchange holding its code finishes before
+		// the families are read), then the grants (a refresh holding its
+		// family finishes before the tokens are read), then every token.
+		if otx, ok := tx.(OAuthStoreTx); ok {
+			if _, err := otx.InvalidateAuthCodes(ctx, req.OrgID, req.SubjectID, now); err != nil {
+				return err
+			}
+			if _, err := otx.RevokeFamilies(ctx, req.OrgID, req.SubjectID, now, req.Reason); err != nil {
+				return err
+			}
+		}
 		var err error
 		n, err = tx.Revoke(ctx, RevokeQuery{OrgID: req.OrgID, SubjectID: req.SubjectID, At: now, Reason: req.Reason})
 		if err != nil {
 			return err
-		}
-		// Their grants end too, so ListGrants no longer shows them.
-		if otx, ok := tx.(OAuthStoreTx); ok {
-			if _, err := otx.RevokeFamilies(ctx, req.OrgID, req.SubjectID, now, req.Reason); err != nil {
-				return err
-			}
 		}
 		return s.emit(ctx, tx, Event{
 			Type: EventRevokedAll, OrgID: req.OrgID, SubjectID: req.SubjectID, Actor: req.Actor,

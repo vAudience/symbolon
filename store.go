@@ -259,6 +259,12 @@ type FamilyRecord struct {
 	RevokedReason   string
 }
 
+// OAuthPurged is what PurgeOAuth deleted.
+type OAuthPurged struct {
+	Codes  int64
+	Grants int64
+}
+
 // FamilyQuery selects the live families of one subject.
 type FamilyQuery struct {
 	OrgID     string
@@ -278,10 +284,12 @@ type OAuthStore interface {
 	// ListFamilies reads the unrevoked, unexpired families of a subject in
 	// (created_at, id) order.
 	ListFamilies(ctx context.Context, q FamilyQuery) ([]FamilyRecord, error)
-	// PurgeOAuth deletes codes that expired before the given time, and
-	// families that expired before it together with their tokens, in one
-	// transaction. It returns how many codes and families it deleted.
-	PurgeOAuth(ctx context.Context, before time.Time) (int64, error)
+	// PurgeOAuth deletes at most limit families that expired before the
+	// given time, together with their tokens, and at most limit codes that
+	// expired before it and are either unconsumed or of a family that no
+	// longer exists (a consumed code stays while its family could be
+	// replayed against). One transaction.
+	PurgeOAuth(ctx context.Context, before time.Time, limit int) (OAuthPurged, error)
 }
 
 // OAuthStoreTx is the OAuth part of a write transaction. A StoreTx of an
@@ -302,14 +310,21 @@ type OAuthStoreTx interface {
 	// CountLiveFamilies counts the unrevoked, unexpired families of a
 	// subject.
 	CountLiveFamilies(ctx context.Context, orgID, subjectID string, now time.Time) (int64, error)
-	// TouchFamily records a refresh.
-	TouchFamily(ctx context.Context, id string, at time.Time) error
+	// TouchFamily records a refresh on an unrevoked family that has not
+	// expired at at, and returns how many rows changed (0 or 1). It is the
+	// refresh's first write, so the family row is locked before any token
+	// row: the global order is family, then tokens.
+	TouchFamily(ctx context.Context, id string, at time.Time) (int64, error)
 	// RevokeFamily marks an unrevoked family revoked and revokes its
-	// unrevoked tokens, keeping earlier revocations. It returns how many
-	// tokens it revoked.
-	RevokeFamily(ctx context.Context, id string, at time.Time, reason RevokeReason) (int64, error)
+	// unrevoked tokens, keeping earlier revocations, family row first. It
+	// reports whether the family changed and how many tokens it revoked.
+	RevokeFamily(ctx context.Context, id string, at time.Time, reason RevokeReason) (bool, int64, error)
 	// RevokeFamilies marks every unrevoked family of an org (and subject,
-	// when set) revoked, for RevokeAll; their tokens are revoked by
-	// StoreTx.Revoke.
+	// when set) revoked, for RevokeAll, before StoreTx.Revoke revokes their
+	// tokens.
 	RevokeFamilies(ctx context.Context, orgID, subjectID string, at time.Time, reason RevokeReason) (int64, error)
+	// InvalidateAuthCodes marks the unconsumed codes of an org (and
+	// subject, when set) consumed, so a code issued before an offboarding
+	// cannot start a grant after it.
+	InvalidateAuthCodes(ctx context.Context, orgID, subjectID string, at time.Time) (int64, error)
 }

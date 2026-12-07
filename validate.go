@@ -103,7 +103,7 @@ func validResource(r string) bool {
 	if r == "" {
 		return true
 	}
-	if len(r) > MaxResourceLen || !validText(r, 1, MaxResourceLen) || strings.ContainsAny(r, " ") {
+	if len(r) > MaxResourceLen || !validText(r, 1, MaxResourceLen) || strings.ContainsAny(r, " #") {
 		return false
 	}
 	u, err := url.Parse(r)
