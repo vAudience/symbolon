@@ -24,7 +24,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     deadlocks nor leaves a live token; revocations skip expired grants and codes, so the purge
     never deadlocks with them (race tests on both dialects)
   - a refresh narrows only the access token (RFC 6749 §6), writes nothing when refused, and
-    prunes its grant's dead rows
+    prunes its grant's expired access rows; rotated refresh rows stay until the grant is purged,
+    so a reuse is detected for the grant's whole life
+  - a cap on rotations per grant (`OAuth.MaxRefreshesPerFamily`, default 10 000) that bounds a
+    grant's rows; `Grant.RefreshCount`
+  - every write reads the clock inside its transaction; `RevokeAll` also invalidates expired,
+    unconsumed codes
 - `VerifyRequest.Audience` and `middleware.Options.Audience`: a resource-bound token verifies only
   where its audience is named exactly, and a named audience accepts only tokens bound to it
   (`OutcomeAudienceRefused`).

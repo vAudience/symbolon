@@ -653,8 +653,8 @@ func (s *Service) Revoke(ctx context.Context, req RevokeRequest) error {
 	if !ok {
 		return ErrNotFound
 	}
-	now := s.now()
 	err := s.cfg.Store.Write(ctx, func(ctx context.Context, tx StoreTx) error {
+		now := s.now()
 		rec, err := tx.Get(ctx, id)
 		if errors.Is(err, ErrNotFound) || (err == nil && !owns(rec, req.OrgID, req.SubjectID)) {
 			return ErrNotFound
@@ -688,7 +688,7 @@ func (s *Service) revokeGrantToken(ctx context.Context, tx StoreTx, rec Record, 
 	if err != nil {
 		return err
 	}
-	actor := actorOr(req.Actor, rec.SubjectID)
+	actor := actorOr(req.Actor, req.SubjectID)
 	changed, err := s.revokeFamily(ctx, tx, otx, rec.FamilyID, req.Reason, actor, now)
 	if err != nil || !changed {
 		return err
@@ -735,9 +735,9 @@ func (s *Service) RevokeAll(ctx context.Context, req RevokeAllRequest) (int64, e
 	if !callerReasons[req.Reason] {
 		return 0, invalidField(fieldReason)
 	}
-	now := s.now()
 	var n int64
 	err := s.cfg.Store.Write(ctx, func(ctx context.Context, tx StoreTx) error {
+		now := s.now()
 		// The global lock order is codes, families, tokens: unconsumed
 		// codes first (one issued before the offboarding cannot start a
 		// grant after it, and an exchange holding its code finishes before

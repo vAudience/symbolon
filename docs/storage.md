@@ -49,7 +49,7 @@ Migration 2 creates `symbolon_device_grants` ([device.md](device.md)):
 Migration 3 creates the OAuth tables ([oauth.md](oauth.md)):
 
 - `symbolon_token_families`: one row per grant (subject, client, resource, scopes, an absolute
-  `expires_at`, last refresh, revocation), with indexes behind `ListGrants` and `PurgeOAuth`
+  `expires_at`, last refresh, rotation count, revocation), with indexes behind `ListGrants` and `PurgeOAuth`
 - `symbolon_auth_codes`: one row per authorization code, the hash of the code, never the code;
   its binding (client, redirect URI, S256 challenge, resource, scopes, subject) and the id of the
   grant its exchange creates
@@ -61,8 +61,11 @@ The OAuth writes lock rows in one global order, **codes, then families, then tok
 exchange consumes its code before it inserts the grant, a refresh touches its family (a guarded
 `UPDATE` that refuses a revoked or expired grant) before it inserts or retires tokens, a grant
 revocation marks the family before its tokens, and `RevokeAll` invalidates codes, then marks
-families, then revokes tokens. Revocations skip expired families, codes and (in `RevokeAll`) tokens; `PurgeOAuth` deletes
-only expired ones, family row before its tokens, codes last, so the two never wait on each other.
+families, then revokes tokens. Revocations skip expired families and (in `RevokeAll`) expired
+tokens; `PurgeOAuth` deletes only expired ones, family row before its tokens, codes last, so the
+two never wait on each other. `RevokeAll` does lock expired unconsumed codes (so none can start a
+grant after the offboarding); the purge takes codes last, after rows a revocation never touches,
+so it may wait on `RevokeAll` but never the reverse.
 `symbolon_auth_codes_subject`, a partial index on unconsumed codes, keeps `RevokeAll`'s code step
 off a full scan. On PostgreSQL this order is what keeps a refresh racing a
 revocation from deadlocking, and what guarantees no token minted by that refresh outlives it.

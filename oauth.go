@@ -41,6 +41,13 @@ const (
 	// MaxFamiliesPerSubjectLimit bounds the setting (and ListGrants).
 	DefaultMaxFamiliesPerSubject = 20
 	MaxFamiliesPerSubjectLimit   = 200
+	// DefaultMaxRefreshesPerFamily bounds how often one grant's refresh
+	// token rotates. Rotated refresh rows are kept until the grant is
+	// purged (reuse detection), so this bounds a grant's rows; at one
+	// refresh an hour it outlasts the default grant lifetime.
+	// MaxRefreshesPerFamilyLimit bounds the setting.
+	DefaultMaxRefreshesPerFamily = 10000
+	MaxRefreshesPerFamilyLimit   = 1000000
 	// AuthCodeIDPrefix is how a code id is shown (cod_…), FamilyIDPrefix
 	// how a grant is (fam_…).
 	AuthCodeIDPrefix = "cod_"
@@ -87,11 +94,15 @@ const (
 // the refresh token's is the KindRefresh lifetime (else
 // DefaultRefreshLifetime), an idle limit renewed by each rotation; both
 // are capped by MaxLifetime and the family's expiry.
+//
+// MaxRefreshesPerFamily bounds a grant's rotations: past it a refresh is
+// refused with ErrInvalidGrant and the client asks the subject again.
 type OAuthConfig struct {
 	CodeLifetime          time.Duration
 	FamilyLifetime        time.Duration
 	RefreshReuseLeeway    time.Duration
 	MaxFamiliesPerSubject int
+	MaxRefreshesPerFamily int
 }
 
 func (o *OAuthConfig) normalise() error {
@@ -110,9 +121,13 @@ func (o *OAuthConfig) normalise() error {
 	if o.MaxFamiliesPerSubject == 0 {
 		o.MaxFamiliesPerSubject = DefaultMaxFamiliesPerSubject
 	}
+	if o.MaxRefreshesPerFamily == 0 {
+		o.MaxRefreshesPerFamily = DefaultMaxRefreshesPerFamily
+	}
 	if o.CodeLifetime < MinAuthCodeLifetime || o.CodeLifetime > MaxAuthCodeLifetime || o.FamilyLifetime < MinFamilyLifetime ||
 		o.RefreshReuseLeeway > MaxRefreshReuseLeeway || o.MaxFamiliesPerSubject < 1 ||
-		o.MaxFamiliesPerSubject > MaxFamiliesPerSubjectLimit {
+		o.MaxFamiliesPerSubject > MaxFamiliesPerSubjectLimit || o.MaxRefreshesPerFamily < 1 ||
+		o.MaxRefreshesPerFamily > MaxRefreshesPerFamilyLimit {
 		return invalidConfig(cfgOAuth)
 	}
 	return nil
@@ -185,6 +200,9 @@ type Grant struct {
 	CreatedAt       time.Time
 	ExpiresAt       time.Time
 	LastRefreshedAt *time.Time
+	// RefreshCount is how many times the grant's refresh token rotated
+	// (OAuthConfig.MaxRefreshesPerFamily bounds it).
+	RefreshCount int
 }
 
 // RevokeOAuthTokenRequest is the client's RFC 7009 revocation request.
@@ -367,8 +385,10 @@ func (s *Service) ExchangeAuthCode(ctx context.Context, req ExchangeRequest) (To
 		outcome error
 	)
 	for attempt := 0; ; attempt++ {
-		now := s.now()
 		err = s.cfg.Store.Write(ctx, func(ctx context.Context, tx StoreTx) error {
+			// The time is taken inside the transaction: a write that waited
+			// on a lock judges expiry at the moment it holds it.
+			now := s.now()
 			outcome = nil
 			otx, err := oauthTx(tx)
 			if err != nil {
@@ -578,8 +598,10 @@ func (s *Service) RefreshTokens(ctx context.Context, req RefreshRequest) (TokenP
 		outcome error
 	)
 	for attempt := 0; ; attempt++ {
-		now := s.now()
 		err = s.cfg.Store.Write(ctx, func(ctx context.Context, tx StoreTx) error {
+			// The time is taken inside the transaction: a write that waited
+			// on a lock judges expiry at the moment it holds it.
+			now := s.now()
 			outcome = nil
 			otx, err := oauthTx(tx)
 			if err != nil {
@@ -623,7 +645,7 @@ func (s *Service) RefreshTokens(ctx context.Context, req RefreshRequest) (TokenP
 			// The family row is the refresh's first lock (the global order
 			// is codes, families, tokens), and the guard refuses a grant
 			// revoked or expired meanwhile.
-			touched, err := otx.TouchFamily(ctx, old.FamilyID, now)
+			touched, err := otx.TouchFamily(ctx, old.FamilyID, now, s.cfg.OAuth.MaxRefreshesPerFamily)
 			if err != nil {
 				return err
 			}
@@ -768,15 +790,20 @@ func (s *Service) RevokeOAuthToken(ctx context.Context, req RevokeOAuthTokenRequ
 	case err != nil:
 		return s.writeErr(ctx, err)
 	}
+	// Another client's token, or one outside any grant, is ignored before
+	// its hash is checked: nothing about it is compared or reported.
+	if rec.ClientID != req.ClientID || rec.FamilyID == "" {
+		return nil
+	}
 	matched, err := tokenMatches(rec, pt)
 	if err != nil {
 		return ErrUnavailable // a corrupt row, as everywhere else
 	}
-	if !matched || rec.ClientID != req.ClientID || rec.FamilyID == "" {
+	if !matched {
 		return nil
 	}
-	now := s.now()
 	err = s.cfg.Store.Write(ctx, func(ctx context.Context, tx StoreTx) error {
+		now := s.now()
 		otx, err := oauthTx(tx)
 		if err != nil {
 			return err
@@ -824,6 +851,7 @@ func (s *Service) ListGrants(ctx context.Context, orgID, subjectID string) ([]Gr
 		out = append(out, Grant{
 			ID: FamilyIDPrefix + r.ID, ClientID: r.ClientID, Resource: r.Resource, Name: r.Name,
 			Scopes: mustScopes(r.Scopes), CreatedAt: r.CreatedAt, ExpiresAt: r.ExpiresAt, LastRefreshedAt: r.LastRefreshedAt,
+			RefreshCount: r.RefreshCount,
 		})
 	}
 	return out, nil
@@ -849,8 +877,8 @@ func (s *Service) RevokeGrant(ctx context.Context, req RevokeGrantRequest) error
 	if !ok || len(id) != IDLength || !isBase62(id) {
 		return ErrNotFound
 	}
-	now := s.now()
 	err := s.cfg.Store.Write(ctx, func(ctx context.Context, tx StoreTx) error {
+		now := s.now()
 		otx, err := oauthTx(tx)
 		if err != nil {
 			return err

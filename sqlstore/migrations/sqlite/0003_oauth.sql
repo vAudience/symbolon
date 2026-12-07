@@ -19,6 +19,7 @@ CREATE TABLE symbolon_token_families (
     created_at        TEXT NOT NULL,
     expires_at        TEXT NOT NULL,
     last_refreshed_at TEXT,
+    refresh_count     INTEGER NOT NULL,
     revoked_at        TEXT,
     revoked_reason    TEXT
 );

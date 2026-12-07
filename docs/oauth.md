@@ -45,10 +45,14 @@ one resource and a scope set. Its access and refresh tokens carry its id.
   a token already revoked, such as a rotated refresh token), `RevokeAll` (offboarding) and both
   replay rules below all end the grant.
 - **Rows per grant.** Each refresh adds an access and a refresh row. The refresh prunes its grant's
-  dead rows: access tokens past expiry, and rotated refresh tokens past their own expiry (a reuse of
-  one is then refused as unknown, without revoking the grant). A grant therefore holds about two
-  rows per refresh within the refresh lifetime. Rate-limit the token endpoint per client: that is
-  the bound on refreshes.
+  access tokens that expired unrevoked. Rotated refresh tokens stay until `PurgeOAuth` deletes the
+  grant, so presenting any of them is detected as a reuse for the grant's whole life, however long
+  ago it rotated. A grant rotates at most `OAuth.MaxRefreshesPerFamily` times (default 10 000, at
+  most `MaxRefreshesPerFamilyLimit` = 1 000 000; one rotation an hour outlasts the default grant
+  lifetime). The rotation past it is `ErrInvalidGrant`, writes nothing and leaves the last pair
+  working until it expires; the client then asks the subject again. A grant therefore holds at
+  most about one refresh row per rotation plus the live access tokens. `Grant.RefreshCount` shows
+  the count. Rate-limit the token endpoint per client as well.
 - `Rotate` refuses grant tokens (`RequestError{Field: "Kind"}`): they renew through
   `RefreshTokens`.
 
@@ -126,12 +130,13 @@ RFC 9700 §4.5 asks for exactly this: a code used twice may have been stolen.
    - **Later, it is a reuse:** the whole grant is revoked (RFC 9700 §4.14).
    - A token revoked for any other reason, or an expired token, is refused.
    - The family is touched by a guarded `UPDATE`, the transaction's first lock: a revoked or
-     expired grant is refused here, even when its token row is still live.
+     expired grant, or one that used up its rotations, is refused here, even when its token row
+     is still live.
    - Scopes may narrow the new **access** token; asking for more than the presented token holds is
      `ErrInvalidScope`. The new refresh token keeps the presented one's scopes (RFC 6749 §6), so a
      later refresh may ask for the rest again. The scopes are decided before anything is written: a
      refused refresh changes nothing, not even the grant's last refresh time.
-   - The new pair is inserted, and the grant's dead rows are pruned (see Grants).
+   - The new pair is inserted, and the grant's expired access rows are pruned (see Grants).
    - The old refresh token is retired by a guarded `UPDATE` (`revoked_reason = rotated`,
      `replaced_by` = the new one). The loser of a concurrent refresh rolls back, re-reads and
      lands in the leeway.
@@ -147,7 +152,7 @@ itself. The events carry an empty `Actor`: the client acted, not a subject. The 
 as the RFC asks, when the token is:
 
 - malformed or unknown;
-- another client's;
+- another client's (checked before its hash is compared);
 - of another kind;
 - already revoked.
 
@@ -158,7 +163,7 @@ Only an outage is an error.
 ### ListGrants, RevokeGrant, PurgeOAuth
 
 - `ListGrants(org, subject)` lists the live grants, oldest first: id, client, resource, name,
-  scopes, creation, expiry and last refresh.
+  scopes, creation, expiry, last refresh and rotation count.
 - `RevokeGrant` revokes one of the subject's grants. Another subject's grant is `ErrNotFound`, and
   revoking twice succeeds.
 - `PurgeOAuth(before, limit)` deletes, in one transaction, and returns `OAuthPurged{Codes, Grants}`:
@@ -172,6 +177,14 @@ Only an outage is an error.
   `MaxPurgeBatch` (10 000); a host repeats while a batch comes back full. Pass the current time (or
   earlier) as `before`, never a future one: revocations skip only what has expired at their own
   clock.
+
+### Time
+
+Each write reads the clock (`Config.Now`) inside its transaction, after it holds its first lock:
+a call that waited on a lock judges expiry at the moment it acts, not when it started. Run every
+instance of a host from one well-synchronised clock (NTP). Expiry comparisons are exact; a host
+whose instances disagree by seconds sees a token expire seconds early or late on some of them,
+and the refresh reuse leeway shifts by the same amount.
 
 ## Verify and audience
 
@@ -193,7 +206,7 @@ never accepted on a route that does. Both refusals are `OutcomeAudienceRefused`.
 | `code_issued`        | IssueAuthCode                         | `CodeID` (`cod_…`), `FamilyID`, `ClientID`, `Scopes`, the subject, `Actor` (who consented) |
 | `code_exchanged`     | the first pair                        | `CodeID`, `FamilyID`, `AccessTokenID`, `RefreshTokenID`, `ClientID`, `Scopes` |
 | `refreshed`          | a rotation                            | `TokenID` (retired refresh), `ReplacedBy` and `RefreshTokenID` (new refresh), `AccessTokenID`, `FamilyID`, `ClientID`, `Scopes` |
-| `family_revoked`     | a grant ended (reported once)         | `FamilyID`, `ClientID`, `Reason` (`replayed` for a replay), `Count` (tokens revoked), `Actor` (empty for a replay or RFC 7009) |
+| `family_revoked`     | a grant ended (reported once)         | `FamilyID`, `ClientID`, `Reason` (`replayed` for a replay), `Count` (tokens revoked), `Actor` (the request's `Actor`, else its `SubjectID`; empty for a replay, RFC 7009 or a host `Revoke` that names neither) |
 | `revoked`            | RFC 7009 with an access token; the host's `Revoke` of a grant token that ended the grant | `TokenID`, `FamilyID`, `ClientID` |
 
 `GrantID` belongs to the device grant; OAuth events never set it.

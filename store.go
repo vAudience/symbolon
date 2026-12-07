@@ -255,8 +255,10 @@ type FamilyRecord struct {
 	// ExpiresAt is absolute: no token of the family outlives it.
 	ExpiresAt       time.Time
 	LastRefreshedAt *time.Time
-	RevokedAt       *time.Time
-	RevokedReason   string
+	// RefreshCount is how many rotations the family has had.
+	RefreshCount  int
+	RevokedAt     *time.Time
+	RevokedReason string
 }
 
 // OAuthPurged is what PurgeOAuth deleted.
@@ -311,26 +313,28 @@ type OAuthStoreTx interface {
 	// subject.
 	CountLiveFamilies(ctx context.Context, orgID, subjectID string, now time.Time) (int64, error)
 	// TouchFamily records a refresh on an unrevoked family that has not
-	// expired at at, and returns how many rows changed (0 or 1). It is the
-	// refresh's first write, so the family row is locked before any token
-	// row: the global order is family, then tokens.
-	TouchFamily(ctx context.Context, id string, at time.Time) (int64, error)
+	// expired at at and has had fewer than maxRefreshes rotations, and
+	// returns how many rows changed (0 or 1). It is the refresh's first
+	// write, so the family row is locked before any token row: the global
+	// order is family, then tokens.
+	TouchFamily(ctx context.Context, id string, at time.Time, maxRefreshes int) (int64, error)
 	// RevokeFamily marks an unrevoked, unexpired family revoked and then
 	// revokes its unrevoked tokens, keeping earlier revocations, family row
 	// first. It reports whether the family changed and how many tokens it
 	// revoked; an unchanged family revokes no token. An expired family is
 	// left to PurgeOAuth.
 	RevokeFamily(ctx context.Context, id string, at time.Time, reason RevokeReason) (bool, int64, error)
-	// PruneFamilyTokens deletes a family's access tokens past expiry and
-	// its rotated refresh tokens past their own expiry, inside a refresh
-	// (the family row is already locked). It returns how many it deleted.
+	// PruneFamilyTokens deletes a family's unrevoked access tokens past
+	// expiry, inside a refresh (the family row is already locked). Rotated
+	// refresh tokens stay for reuse detection. It returns how many it
+	// deleted.
 	PruneFamilyTokens(ctx context.Context, familyID string, at time.Time) (int64, error)
 	// RevokeFamilies marks every unrevoked, unexpired family of an org
 	// (and subject, when set) revoked, for RevokeAll, before StoreTx.Revoke
 	// revokes their tokens.
 	RevokeFamilies(ctx context.Context, orgID, subjectID string, at time.Time, reason RevokeReason) (int64, error)
-	// InvalidateAuthCodes marks the unconsumed, unexpired codes of an org
-	// (and subject, when set) consumed, so a code issued before an offboarding
+	// InvalidateAuthCodes marks the unconsumed codes of an org (and
+	// subject, when set) consumed, expired ones too, so a code issued before an offboarding
 	// cannot start a grant after it.
 	InvalidateAuthCodes(ctx context.Context, orgID, subjectID string, at time.Time) (int64, error)
 }

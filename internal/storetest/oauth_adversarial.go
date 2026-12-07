@@ -36,6 +36,7 @@ func runOAuthAdversarial(t *testing.T, open func(t *testing.T) Harness) {
 	t.Run("OAuthPurgeRacesRevocation", func(t *testing.T) { testOAuthPurgeRacesRevocation(t, open(t)) })
 	t.Run("OAuthRefreshPrunesDeadRows", func(t *testing.T) { testOAuthPrune(t, open(t)) })
 	t.Run("OAuthExpiredGrantIsLeftToThePurge", func(t *testing.T) { testOAuthExpiredGrantRevoke(t, open(t)) })
+	t.Run("OAuthRotationCap", func(t *testing.T) { testOAuthRotationCap(t, open(t)) })
 	t.Run("OAuthDefaultLifetimes", func(t *testing.T) { testOAuthDefaultLifetimes(t, open(t)) })
 }
 
@@ -484,14 +485,39 @@ func testOAuthPrune(t *testing.T, h Harness) {
 	kept(p0.Refresh.Token.ID, "a rotated refresh token is kept while it could be reused")
 
 	k.Clock.Advance(23 * time.Hour)
-	_, err = k.refresh(p1.Refresh.Secret.Reveal())
+	p2, err := k.refresh(p1.Refresh.Secret.Reveal())
 	require.NoError(t, err)
 	gone(p1.Access.Token.ID, "an expired access token is pruned")
-	gone(p0.Refresh.Token.ID, "a rotated refresh token past its own expiry is pruned")
+	kept(p0.Refresh.Token.ID, "a rotated refresh token past its own expiry stays: a reuse is still detected")
 	kept(p1.Refresh.Token.ID, "the just-rotated refresh token stays")
 	kept(other.Access.Token.ID, "another grant's rows are untouched")
 	_, err = k.refresh(p0.Refresh.Secret.Reveal())
-	require.ErrorIs(t, err, symbolon.ErrInvalidGrant, "a pruned token is unknown")
+	require.ErrorIs(t, err, symbolon.ErrInvalidGrant)
+	_, err = k.Service.Verify(ctx, p2.Access.Secret.Reveal(), accessOnly)
+	require.ErrorIs(t, err, symbolon.ErrInvalid, "reusing a long-rotated refresh token still ends the grant")
+}
+
+var accessOnly = symbolon.VerifyRequest{AcceptKinds: []symbolon.Kind{symbolon.KindAccess}, Audience: ResourceMCP}
+
+// testOAuthRotationCap: a grant rotates at most MaxRefreshesPerFamily
+// times; the refusal writes nothing and leaves the last pair working.
+func testOAuthRotationCap(t *testing.T, h Harness) {
+	k := OAuthKit(t, h, func(c *symbolon.Config) { c.OAuth.MaxRefreshesPerFamily = 2 })
+	ctx := context.Background()
+	pair := k.exchange(t)
+	for range 2 {
+		next, err := k.refresh(pair.Refresh.Secret.Reveal())
+		require.NoError(t, err)
+		pair = next
+	}
+	_, err := k.refresh(pair.Refresh.Secret.Reveal())
+	require.ErrorIs(t, err, symbolon.ErrInvalidGrant, "the third rotation is refused")
+	_, err = k.Service.Verify(ctx, pair.Access.Secret.Reveal(), accessOnly)
+	require.NoError(t, err, "a refused rotation does not end the grant")
+	grants, err := k.Service.ListGrants(ctx, OrgA, UserA)
+	require.NoError(t, err)
+	require.Len(t, grants, 1)
+	assert.Equal(t, 2, grants[0].RefreshCount)
 }
 
 func testOAuthExpiredGrantRevoke(t *testing.T, h Harness) {

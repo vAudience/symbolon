@@ -23,7 +23,7 @@ const authCodeColumns = `id, hash_alg, code_hash, client_id, redirect_uri, code_
     org_id, subject_type, subject_id, created_by, token_name, family_id, created_at, expires_at, consumed_at`
 
 const familyColumns = `id, org_id, subject_type, subject_id, client_id, resource, scopes, name, created_by,
-    created_at, expires_at, last_refreshed_at, revoked_at, revoked_reason`
+    created_at, expires_at, last_refreshed_at, refresh_count, revoked_at, revoked_reason`
 
 const (
 	sqlInsertAuthCode = `INSERT INTO symbolon_auth_codes (` + authCodeColumns + `)
@@ -38,7 +38,7 @@ ON CONFLICT (id) DO NOTHING`
 WHERE id = $2 AND consumed_at IS NULL AND expires_at > $1`
 
 	sqlInsertFamily = `INSERT INTO symbolon_token_families (` + familyColumns + `)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
 ON CONFLICT (id) DO NOTHING`
 
 	sqlGetFamily = `SELECT ` + familyColumns + ` FROM symbolon_token_families WHERE id = $1`
@@ -52,9 +52,10 @@ ORDER BY created_at, id
 LIMIT $4`
 
 	// sqlTouchFamily is a refresh's first write: it locks the family row
-	// before any token row, and refuses a revoked or expired family.
-	sqlTouchFamily = `UPDATE symbolon_token_families SET last_refreshed_at = $1
-WHERE id = $2 AND revoked_at IS NULL AND expires_at > $1`
+	// before any token row, counts the rotation, and refuses a revoked or
+	// expired family, or one that used up its rotations ($3).
+	sqlTouchFamily = `UPDATE symbolon_token_families SET last_refreshed_at = $1, refresh_count = refresh_count + 1
+WHERE id = $2 AND revoked_at IS NULL AND expires_at > $1 AND refresh_count < $3`
 
 	// The revocations never lock an expired family or code: those belong
 	// to the purge, which so shares no row with a revocation and cannot
@@ -69,15 +70,15 @@ WHERE family_id = $3 AND revoked_at IS NULL`
 WHERE org_id = $3 AND revoked_at IS NULL AND expires_at > $1 AND (CAST($4 AS TEXT) = '' OR subject_id = $4)`
 
 	sqlInvalidateAuthCodes = `UPDATE symbolon_auth_codes SET consumed_at = $1
-WHERE org_id = $2 AND consumed_at IS NULL AND expires_at > $1 AND (CAST($3 AS TEXT) = '' OR subject_id = $3)`
+WHERE org_id = $2 AND consumed_at IS NULL AND (CAST($3 AS TEXT) = '' OR subject_id = $3)`
 
-	// sqlPruneFamilyTokens drops a family's rows that can no longer do
-	// anything: access tokens past expiry, and rotated refresh tokens past
-	// their own expiry (a reuse of one is refused as unknown). It keeps a
-	// grant's rows bounded by what is live within the refresh lifetime.
+	// sqlPruneFamilyTokens drops a family's access tokens that expired
+	// unrevoked: they can do nothing and record nothing. Rotated refresh
+	// tokens stay until the family is purged, so a reuse is detected for
+	// the grant's whole life; the rotation cap bounds them.
 	//nolint:gosec // G101: a statement on the tokens table, not a credential
-	sqlPruneFamilyTokens = `DELETE FROM symbolon_tokens WHERE family_id = $1 AND expires_at <= $2
-  AND (kind = $3 OR revoked_reason = $4)`
+	sqlPruneFamilyTokens = `DELETE FROM symbolon_tokens WHERE family_id = $1 AND kind = $3 AND expires_at <= $2
+  AND revoked_at IS NULL`
 
 	sqlExpiredFamilies = `SELECT id FROM symbolon_token_families WHERE expires_at < $1 ORDER BY expires_at, id LIMIT $2`
 
@@ -123,7 +124,7 @@ func scanFamily(row rowScanner) (symbolon.FamilyRecord, error) {
 		refreshed, revoked nullTime
 	)
 	err := row.Scan(&r.ID, &r.OrgID, &r.SubjectType, &r.SubjectID, &r.ClientID, &r.Resource, &r.Scopes, &r.Name, &createdBy,
-		&created, &expires, &refreshed, &revoked, &reason)
+		&created, &expires, &refreshed, &r.RefreshCount, &revoked, &reason)
 	if errors.Is(err, sql.ErrNoRows) {
 		return symbolon.FamilyRecord{}, symbolon.ErrNotFound
 	}
@@ -243,7 +244,7 @@ func (t storeTx) ConsumeAuthCode(ctx context.Context, id string, now time.Time) 
 func (t storeTx) InsertFamily(ctx context.Context, r symbolon.FamilyRecord) error {
 	return insertedOne(t.ex.ExecContext(ctx, sqlInsertFamily,
 		r.ID, r.OrgID, r.SubjectType, r.SubjectID, r.ClientID, r.Resource, r.Scopes, r.Name, optText(r.CreatedBy),
-		dbTime(r.CreatedAt), dbTime(r.ExpiresAt), optTime(r.LastRefreshedAt), optTime(r.RevokedAt), optText(r.RevokedReason)))
+		dbTime(r.CreatedAt), dbTime(r.ExpiresAt), optTime(r.LastRefreshedAt), r.RefreshCount, optTime(r.RevokedAt), optText(r.RevokedReason)))
 }
 
 func (t storeTx) GetFamily(ctx context.Context, id string) (symbolon.FamilyRecord, error) {
@@ -256,8 +257,8 @@ func (t storeTx) CountLiveFamilies(ctx context.Context, orgID, subjectID string,
 	return n, err
 }
 
-func (t storeTx) TouchFamily(ctx context.Context, id string, at time.Time) (int64, error) {
-	return affected(t.ex.ExecContext(ctx, sqlTouchFamily, dbTime(at), id))
+func (t storeTx) TouchFamily(ctx context.Context, id string, at time.Time, maxRefreshes int) (int64, error) {
+	return affected(t.ex.ExecContext(ctx, sqlTouchFamily, dbTime(at), id, maxRefreshes))
 }
 
 func (t storeTx) RevokeFamily(ctx context.Context, id string, at time.Time, reason symbolon.RevokeReason) (bool, int64, error) {
@@ -272,8 +273,7 @@ func (t storeTx) RevokeFamily(ctx context.Context, id string, at time.Time, reas
 }
 
 func (t storeTx) PruneFamilyTokens(ctx context.Context, familyID string, at time.Time) (int64, error) {
-	return affected(t.ex.ExecContext(ctx, sqlPruneFamilyTokens, familyID, dbTime(at), string(symbolon.KindAccess),
-		string(symbolon.ReasonRotated)))
+	return affected(t.ex.ExecContext(ctx, sqlPruneFamilyTokens, familyID, dbTime(at), string(symbolon.KindAccess)))
 }
 
 func (t storeTx) InvalidateAuthCodes(ctx context.Context, orgID, subjectID string, at time.Time) (int64, error) {

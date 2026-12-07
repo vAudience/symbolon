@@ -27,6 +27,10 @@ func TestNew_RefusesUnusableOAuthConfig(t *testing.T) {
 		"grant cap above limit": func(c *symbolon.Config) {
 			c.OAuth.MaxFamiliesPerSubject = symbolon.MaxFamiliesPerSubjectLimit + 1
 		},
+		"negative rotation cap": func(c *symbolon.Config) { c.OAuth.MaxRefreshesPerFamily = -1 },
+		"rotation cap above limit": func(c *symbolon.Config) {
+			c.OAuth.MaxRefreshesPerFamily = symbolon.MaxRefreshesPerFamilyLimit + 1
+		},
 		"code kind lifetime": func(c *symbolon.Config) {
 			c.KindLifetimes = map[symbolon.Kind]time.Duration{symbolon.KindAuthCode: time.Minute}
 		},

@@ -129,7 +129,7 @@ func testOAuthRoundTrip(t *testing.T, h Harness) {
 	fam := symbolon.FamilyRecord{
 		ID: "famfamfamfam", OrgID: OrgA, SubjectType: UserType, SubjectID: UserA, ClientID: ClientMCP, Resource: ResourceMCP,
 		Scopes: "items:read", Name: "ünïcode client", CreatedBy: UserB, CreatedAt: Epoch, ExpiresAt: Epoch.Add(90 * 24 * time.Hour),
-		LastRefreshedAt: &refreshed,
+		LastRefreshedAt: &refreshed, RefreshCount: 7,
 	}
 	require.NoError(t, oauthTx(t, st, func(ctx context.Context, tx symbolon.OAuthStoreTx) error {
 		if err := tx.InsertAuthCode(ctx, code); err != nil {
