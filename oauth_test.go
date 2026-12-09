@@ -69,6 +69,8 @@ func TestOAuth_NeedsFormatsAndAnOAuthStore(t *testing.T) {
 	require.ErrorIs(t, err, symbolon.ErrInvalidConfig)
 	_, err = kt.Service.PurgeOAuth(ctx, time.Now(), 10)
 	require.ErrorIs(t, err, symbolon.ErrInvalidConfig)
+	_, err = kt.Service.PurgeSubject(ctx, storetest.UserA)
+	require.ErrorIs(t, err, symbolon.ErrInvalidConfig, "a store without the subject contract")
 }
 
 func TestIssueAuthCode_RefusesBadRequests(t *testing.T) {

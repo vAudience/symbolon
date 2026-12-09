@@ -183,6 +183,7 @@ func Run(t *testing.T, open func(t *testing.T) Harness) {
 	t.Run("CrossOrgIsNotFound", func(t *testing.T) { testCrossOrg(t, open(t)) })
 	t.Run("ClosedStoreFailsClosed", func(t *testing.T) { testClosedStore(t, open(t)) })
 	t.Run("CanceledIsNotAnOutage", func(t *testing.T) { testCanceled(t, open(t)) })
+	t.Run("PurgeSubject", func(t *testing.T) { testPurgeSubject(t, open(t)) })
 	t.Run("Migrate", func(t *testing.T) { testMigrate(t, open(t)) })
 	runDevice(t, open)
 	runOAuth(t, open)

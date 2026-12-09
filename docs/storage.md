@@ -110,6 +110,17 @@ if err := sqlstore.Migrate(ctx, writerDB, sqlstore.DialectPostgres); err != nil 
 never touched is version 0. `Store.Check(ctx)` returns `ErrSchemaOutdated` while the schema is older
 than this release needs. Hosts that migrate from a separate job call it from their readiness probe.
 
+## Purging a subject
+
+`Service.PurgeSubject(ctx, subjectID)` deletes every row whose subject is `subjectID`, in every org:
+tokens (revoked or not), grant families, auth codes and device grants. It is meant for an account
+deletion. Revoke first (`RevokeAll`), keep the tokens revoked through the host's grace period, then
+purge. The purge runs as one transaction in the global lock order (codes, device grants, families,
+tokens), so it waits for a running exchange, poll or refresh instead of deadlocking with it. A purged
+token verifies as unknown. The purge emits no event; the host deletes its own rows about the subject.
+A store must implement `symbolon.SubjectStore` (sqlstore does), otherwise the call answers
+`ErrInvalidConfig`.
+
 ## Conformance
 
 `internal/storetest` is the suite every dialect passes. It covers:
@@ -123,6 +134,7 @@ than this release needs. Hosts that migrate from a separate job call it from the
 - exactly one winner among concurrent rotations
 - `OnEvent` atomicity
 - fail-closed lookups
+- a subject purge removes every row of that subject and nothing of another
 - concurrent `Migrate`
 
 It runs on:

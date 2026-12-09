@@ -341,3 +341,22 @@ type OAuthStoreTx interface {
 	// purge never deletes a code that young (PurgeMinAge).
 	InvalidateAuthCodes(ctx context.Context, orgID, subjectID string, at, expiredAfter time.Time) (int64, error)
 }
+
+// SubjectStore removes everything stored for one subject: an account
+// deletion. The sqlstore package implements it; a Service whose Store does
+// not refuses PurgeSubject with ErrInvalidConfig.
+type SubjectStore interface {
+	// PurgeSubject deletes, in one transaction and in the global lock order
+	// (codes, device grants, families, tokens), every auth code, device
+	// grant, grant family and token whose subject is subjectID, in every
+	// org, revoked or not.
+	PurgeSubject(ctx context.Context, subjectID string) (SubjectPurged, error)
+}
+
+// SubjectPurged counts the rows PurgeSubject deleted.
+type SubjectPurged struct {
+	Codes   int64
+	Devices int64
+	Grants  int64
+	Tokens  int64
+}

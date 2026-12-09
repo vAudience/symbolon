@@ -4,6 +4,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-09 - Subject purge
+
+### Added
+- `Service.PurgeSubject` and the `SubjectStore` contract (sqlstore implements it): an account
+  deletion removes every token, grant family, auth code and device grant of one subject, in every
+  org, in one transaction in the global lock order ([docs/storage.md](docs/storage.md#purging-a-subject)).
+  Conformance test `PurgeSubject` on both dialects.
+
 ## [0.4.0] - 2026-12-07 - Authorization code grant
 
 ### Added
